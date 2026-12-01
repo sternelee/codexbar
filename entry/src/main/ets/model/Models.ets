@@ -1134,8 +1134,11 @@ export function needsSecondCredential(providerId: string): boolean {
     providerId === 'sub2api' || providerId === 'devin' || providerId === 'bedrock' ||
     providerId === 'clawrouter' || providerId === 'doubao' ||
     providerId === 'minimax' ||
-    // 必填：FLORA Workspace ID / Future AGI Secret Key / Cosmic Project ID
+    // 必填：FLORA Workspace ID / Future AGI Secret Key / Cosmic Project ID / Exa API key ID
     providerId === 'flora' || providerId === 'futureagi' || providerId === 'cosmic' ||
+    providerId === 'exa' ||
+    // 可选：Aixy 自托管 Base URL
+    providerId === 'aixy' ||
     // 可选：站点（qoder.com / qoder.com.cn；空 = 按粘贴内容自动路由）
     providerId === 'qoder';
 }
@@ -1165,6 +1168,12 @@ export function secondCredentialHint(providerId: string): string {
   }
   if (providerId === 'cosmic') {
     return LT('必填：Project ID');
+  }
+  if (providerId === 'exa') {
+    return LT('必填：API key ID（不是 Service Key）');
+  }
+  if (providerId === 'aixy') {
+    return LT('可选：自托管 Base URL（默认 https://api.aixy-gateway.com）');
   }
 
   return LT('可选：组织 / 账号 ID');

@@ -158,6 +158,12 @@ export function iconFileFor(providerId: string): string | null {
       return 'aerostack.svg';
     case 'cosmic':
       return 'cosmic.svg';
+    case 'exa':
+      return 'exa.svg';
+    case 'aixy':
+      return 'aixy.svg';
+    case 'chatbox':
+      return 'chatbox.svg';
     case 'copilot':
       return 'copilot.svg';
     case 'doubao':

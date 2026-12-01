@@ -31,6 +31,7 @@ import {
   tavilyCount,
   tavilyRows
 } from '../main/ets/providers/MoreProviders9';
+import { aixyBudgets, aixyCount, aixyNumber, chatboxPool, exaMonthRange } from '../main/ets/providers/MoreProviders10';
 import { deepseekCostText, deepseekCountText, deepseekDetailSections, deepseekMonthlyUsage,
   deepseekPlatformUsage, siliconflowErrorText, siliconflowCnErrorText, SILICONFLOW_HOSTS } from '../main/ets/providers/ApiKeyProviders';
 import { HttpResult } from '../main/ets/net/Http';
@@ -2927,6 +2928,58 @@ const EXTRA_REGION_JSON = `{"region":"ap-1"}`;
       expect(cosmicLimit('100')).assertEqual(100);
       expect(cosmicLimit('unlimited') === undefined).assertTrue();
       expect(cosmicLimit(null)).assertEqual(null);
+    });
+
+    it('Eleventh_batch_providers', 0, () => {
+      // Exa 本月 UTC 区间：start = 当月 1 日 UTC，end = 整秒
+      const now = Date.UTC(2026, 11, 15, 10, 20, 30, 789);
+      const range = exaMonthRange(now);
+      expect(range[0]).assertEqual(Date.UTC(2026, 11, 1));
+      expect(range[1]).assertEqual(Date.UTC(2026, 11, 15, 10, 20, 30));
+      // Aixy 数字：null → undefined；纯数字串转数字；科学计数法 / 负数 → null（非法）
+      expect(aixyNumber(null) === undefined).assertTrue();
+      expect(aixyNumber('12.5')).assertEqual(12.5);
+      expect(aixyNumber(3)).assertEqual(3);
+      expect(aixyNumber('-1') === null).assertTrue();
+      expect(aixyNumber('1e3') === null).assertTrue();
+      expect(aixyCount(1000)).assertEqual(1000);
+      expect(aixyCount(1.5) === null).assertTrue();
+      // Aixy budgets：hard 优先、known 优先、用量降序；id 去重；applies_to 归属校验
+      const keyObj = parseJson('{"id":"k1","project_id":"p1"}') as Record<string, Json>;
+      const mk = (id: string, hard: boolean, spent: number, avail = 'available') =>
+        `{"id":"${id}","scope":"project","interval":"monthly","enforcement":"${hard ? 'hard' : 'monitor'}",` +
+        `"shared":false,"limit_usd":100,"applies_to":[{"api_key_id":"k1","project_id":"p1"}],` +
+        `"availability":{"status":"${avail}","spent_usd":${spent},"reserved_usd":0,"remaining_usd":${100 - spent}},` +
+        `"spend_status":"available","spend_usd":${spent},"remaining_usd":${100 - spent}}`;
+      const sorted = aixyBudgets([
+        parseJson(mk('b-monitor', false, 90))!, parseJson(mk('a-hard', true, 10))!,
+        parseJson(mk('c-hard', false, 50))!
+      ], 'k1', keyObj);
+      expect(sorted != null).assertTrue();
+      // hard 优先 → a-hard 第一；两个 monitor 之间用量降序 → 90% 在 50% 前
+      expect(sorted![0].id).assertEqual('aixy-a-hard');
+      expect(sorted![1].id).assertEqual('aixy-b-monitor');
+      expect(sorted![2].id).assertEqual('aixy-c-hard');
+      expect(sorted![0].hard).assertTrue();
+      // hard + availability unavailable → known=false，窗口 usageKnown=false
+      const unknownHard = aixyBudgets([parseJson(mk('x', true, 10, 'unavailable'))!], 'k1', keyObj);
+      expect(unknownHard![0].known).assertFalse();
+      expect(unknownHard![0].window.usageKnown).assertFalse();
+      // 归属不匹配 → 整体失败
+      const foreign = parseJson(mk('y', true, 10))! as Record<string, Json>;
+      const applies = foreign['applies_to'] as Json[];
+      (applies[0] as Record<string, Json>)['api_key_id'] = 'other';
+      expect(aixyBudgets([foreign], 'k1', keyObj)).assertEqual(null);
+      // id 重复 → 失败
+      expect(aixyBudgets([parseJson(mk('dup', true, 10))!, parseJson(mk('dup', false, 20))!], 'k1', keyObj)).assertEqual(null);
+      // Chatbox 池：used 与 limit 都在才出（hypium 对对象比引用，逐字段断言）
+      const pool = chatboxPool(parseJson('{"token_usage":10,"token_limit":100}') as Record<string, Json>, 'token_usage', 'token_limit');
+      expect(pool != null).assertTrue();
+      expect(pool!.used).assertEqual(10);
+      expect(pool!.limit).assertEqual(100);
+      expect(chatboxPool(parseJson('{"token_usage":10}') as Record<string, Json>, 'token_usage', 'token_limit')).assertEqual(null);
+      expect(chatboxPool(null, 'token_usage', 'token_limit')).assertEqual(null);
+      expect(chatboxPool(parseJson('{"token_usage":-1,"token_limit":100}') as Record<string, Json>, 'token_usage', 'token_limit')).assertEqual(null);
     });
   });
 }

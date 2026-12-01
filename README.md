@@ -25,7 +25,7 @@
 - **中英文切换**：设置页顶部「显示语言」行（中文 / English）即点即切，全应用文案随之切换——界面框架用 `L(zh, en)` 内联双语，服务商/模型层（`providers/` + `Models` 的明细行标签、错误原因、authHint、窗口名）用 `LT(zh)` 集中查表翻译（`I18n.ets` 的 342 条词典，未收录自动回退中文），时间单位（`3小时15分` / `3h 15m`）、错误提示、提醒通知与桌面卡片一并覆盖；选择持久化（`app_lang`），默认中文。依赖中文串的运行时判定（如 zai 窗口识别 `title === '5 小时窗口'`、凭证失效检测）两侧同语言包裹，两种语言下行为一致。
 - **明亮 / 暗色自适配**：配色全部走资源引用，`resources/base/element/color.json`（明亮）与 `resources/dark/element/color.json`（暗色）各一套，跟随系统深浅色即时切换，无需手工监听；启动窗口背景、服务卡片、明细图表与品牌图标衬底一并适配（卡片数据只能传 JSON，所以传的是用量「等级」而不是色值）。
 
-## 支持的服务商（79 家）
+## 支持的服务商（82 家）
 
 | 服务商                           | 方式                               | 凭证                                                                                                 | 展示内容                                                                                                                                                                                                                                                        |
 | -------------------------------- | ---------------------------------- | ---------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -73,6 +73,9 @@
 | Future AGI                       | API Key（+ Secret Key）            | API Key；第二栏必填 Secret Key（`X-Secret-Key` 头）                                                  | `dimensions[]` 多计量维度，`ai_credits` / `gateway_requests` 出窗口；计费周期与预计费用                                                                                                                                                                         |
 | Aerostack                        | 账户 JWT                           | Aerostack 账户 JWT                                                                                   | 月度 AI Token 用量 / 额度 / 剩余 / 超出；周期与 tier                                                                                                                                                                                                            |
 | Cosmic AI                        | API Key（+ Project ID）            | Cosmic Personal Access Token；第二栏必填 Project ID                                                  | 输入 / 输出 Token 两窗口（额度支持 `1.5M` / `200k` 字符串）                                                                                                                                                                                                     |
+| Exa                              | API Key（+ API key ID）            | Exa Service Key（Team Management）；第二栏必填 API key ID                                            | 本月 UTC 区间逐 Key 消费（响应 `period` 须与请求严格一致）                                                                                                                                                                                                      |
+| Aixy                             | API Key（+ 可选 Base URL）         | Aixy 项目 API Key；第二栏可选自托管 Base URL                                                         | `budgets[]` 多预算（hard / known / 用量排序，前两条出主次窗口，其余进附加窗口）+ 近 7 天请求 / Token / 已归因消费                                                                                                                                               |
+| Chatbox AI                       | API Key                            | Chatbox AI License Key                                                                               | 计划 / 配额 / 积分 / 加购 / 图像五池；计划出主窗口（含下次刷新重置）、加购积分出次窗口                                                                                                                                                                          |
 | xAI (Grok)                       | Management Key                     | Key + Team ID                                                                                        | 预付余额                                                                                                                                                                                                                                                        |
 | Venice                           | API Key                            | venice.ai Key                                                                                        | USD/Diem 余额                                                                                                                                                                                                                                                   |
 | Nous Research                    | Portal Token                       | 访问令牌                                                                                             | 订阅额度构成                                                                                                                                                                                                                                                    |
@@ -111,11 +114,12 @@
 
 ### 其余服务商可行性分级（对照源工程 116 家文档条目）
 
-> 2026-12-01 对照上游 `v0.85.x`（HEAD `a26ca57b5`，2026-11-21）重新盘点：源工程 README 列出 116 家服务商条目，本项目已对齐 79 家，剩余 37 家按下列分级处理。
+> 2026-12-01 对照上游 `v0.85.x`（HEAD `a26ca57b5`，2026-11-21）重新盘点：源工程 README 列出 116 家服务商条目，本项目已对齐 82 家，剩余 34 家按下列分级处理。
 
 - **本轮对齐（第九批，纯 API Key 直连查余额，`MoreProviders8.ets`）**：fal、Linkup、abliteration.ai、Tripo、Soniox、Atlas Cloud。
 - **本轮对齐（第十批，API Key 直连，含第二字段，`MoreProviders9.ets`）**：Sofya、Munito、TrustedRouter、Tavily、DevPass、FLORA（+ Workspace ID）、Future AGI（+ Secret Key）、Aerostack（账户 JWT）、Cosmic AI（+ Project ID）。
-- **下一批候选**：Aixy（API Key + 可选 Base URL；`budgets[]` 最多 64 条嵌套校验，复杂度高，单独处理）、Exa（Service Key + API key ID，月度 UTC 区间）、Bifrost / Chatbox AI（待评估）。
+- **本轮对齐（第十一批，`MoreProviders10.ets`）**：Exa（Service Key + API key ID）、Aixy（API Key + 可选 Base URL，`budgets[]` 嵌套校验）、Chatbox AI（License Key，五池）。
+- **下一批候选**：Bifrost（Virtual Key + Base URL，duration 解析与 scopes 嵌套，复杂度高，单独处理）；其余为网页会话 / 桌面专属类，见下方「仍不迁移」。
 - **本轮恢复（网页会话 / OAuth 网页登录）**：Claude（claude.ai `sessionKey`，应用内网页登录自动捕获）、Codex（PKCE 授权 + refresh token 续期，同时保留 PAT 路径）、Perplexity、Manus、MiMo、Mistral、T3 Chat、Qoder、Muse Code、Abacus、Command Code、LongCat、ZoomMate、Notion AI、OpenCode（`_server` RPC），以及 Groq / Kimi 编码版 / ClawRouter / OpenCode Go 的 Cookie 路径。对应 API Key 侧能力保留：Claude/Anthropic 控制台走 Admin API Key（`anthropic-console`），Kimi 走 Kimi Code API Key，ClawRouter / OpenCode Go 可填 API Key。
 - **仍不迁移（桌面专属 / CLI 探测 / HTML 抓取 / 浏览器存储）**：Gemini / Antigravity / Vertex AI（OAuth 或桌面授权）、AWS Bedrock Profile 模式、Azure 容器外端点、Augment / Windsurf / JetBrains / Zed / CodeRabbit（CLI 探测或浏览器 Cookie 存储）、Kiro / xKiro（AWS / 桌面 CLI）、Copilot 预算页括取、Ollama 本地、StepFun（设备注册）、QwenCloud 与 Alibaba Token Plan（阿里云控制台 Cookie+sec_token 签名 RPC 网关）、Grok 消费版（需桌面 `grok login`）、Sakana / Replicate（HTML 解析）、Pi（本地 CLI 会话读取器）、Wayfinder（仅 localhost）、Helmcode / TypeSafe / Langdock / Raycast / Google Developer Program / OpenDesign / X API / LithosAI / Claude Platform / TinyApi / Chatbox AI / Bifrost / llmman / Droid（网页会话或本地守护进程，待评估 Cookie 路径可行性）。
 
@@ -269,6 +273,16 @@ ArkUI-X **不支持**鸿蒙服务卡片（SDK 的插件清单里没有任何 for
 凭证仅保存在本机应用数据目录，不经过任何中间服务器；刷新时由设备直连各服务商接口（与 macOS 版 "Privacy-first" 原则一致）。
 
 ## 后续计划
+
+### 2026-12-01 · 第十一批 3 家（Exa / Aixy / Chatbox AI）
+
+- **新增 `providers/MoreProviders10.ets`**（对照上游 QuickJS 插件逐行迁移）：
+  - **Exa**：`x-api-key` Service Key + 第二凭证 API key ID（`'.'` / `'..'` 拒绝）；`exaMonthRange()` 复刻「本月 1 日 UTC → 当前整秒」区间；响应 `period.start/end` 必须与请求严格一致（`Date.parse` 比较），不一致按解析失败；401 / 403 单独转译（普通搜索 Key 不支持 / 需 Team Management 且同团队）。
+  - **Aixy**：Bearer + 可选第二凭证 Base URL（去尾斜杠、拒绝 `?`/`#`、去 `/v1` 后缀再拼 `/v1/usage`）；404 转译为「实例不提供用量端点」；`object=currency=USD` 合约校验；`aixyBudgets()` 复刻插件 budgets 校验——id 去重、scope / interval 枚举、`enforcement ∈ {hard, monitor}`、`shared` 布尔、`limit_usd > 0`、`applies_to` 非空且每条归属本 key 与本项目、availability 三态；hard 预算的 spent / reserved / remaining 取 `availability`，monitor 取顶层；known=false 时窗口 `usageKnown=false`；排序 hard → known → 用量降序 → id；前两条出主次窗口，其余进 `extraRateWindows`；明细每 24 条分组。近 7 天 `usage.window` 必须为 `7d`，归因覆盖校验（attributed ≤ requests、partial ≤ attributed、spend > 0 时 attributed ≠ 0）。
+  - **Chatbox AI**：`Authorization` 头直接放 license key（不加 Bearer）+ `Cache-Control: no-store`；Key 长度 ≤ 4096 且无空白；`unified_token_usage_details[]`（≤ 100）取 `type=plan` 的池（重复即失败），其余未过期的奖励池累加；`aggregated_reward_details` 存在时优先；五池（plan / total / rewards / expansion / images）至少一个才有效；主窗口要求 `status ∈ {undefined, active}` 且未过期，重置时间取 `token_next_refresh_time`（须早于过期时间）；加购积分出次窗口。
+- **注册**：`ProviderRegistry` +3；`ProviderIcon` +3（Exa 是 106×129 的竖向字标）；`Models.ets` 第二凭证登记 Exa（必填）/ Aixy（可选）；`I18n.ets` 词典 +41 条（去重 9 个）。
+- **验证**：`devecocli build` BUILD SUCCESSFUL（`entry-default-signed.hap` 2,850,002 B）；本地单测 **73/73**（新增 `Eleventh_batch_providers`，覆盖 `exaMonthRange` 跨月、`aixyNumber` / `aixyCount` 的 null / 字符串 / 科学计数法 / 小数分支、`aixyBudgets` 的排序 / hard+unavailable→unknown / 归属不匹配 / id 重复、`chatboxPool` 的双字段 / 缺字段 / 负数）。
+- **踩坑**：同一函数内 `const key = setting.credential` 与 `const key = asObj(...)` 重名，ArkTS 把后者推成 `string` 导致后续 `optStr(key, …)` 报「string 不能赋给 Record」；`let x: T | null = null` 在循环里用 `x = {…}` 赋值后再读 `x?.used`，ArkTS 推成 `never`——改为显式累加变量。
 
 ### 2026-12-01 · 第十批 9 家（API Key + 第二字段）
 

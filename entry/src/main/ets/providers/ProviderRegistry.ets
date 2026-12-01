@@ -82,6 +82,7 @@ import {
   createTavilyProvider,
   createTrustedRouterProvider
 } from './MoreProviders9';
+import { createAixyProvider, createChatboxProvider, createExaProvider } from './MoreProviders10';
 import {
   createAmpProvider,
   createAzureOpenAIProvider,
@@ -186,6 +187,9 @@ export class ProviderRegistry {
         createFutureAgiProvider(),
         createAerostackProvider(),
         createCosmicProvider(),
+        createExaProvider(),
+        createAixyProvider(),
+        createChatboxProvider(),
       ];
     }
     return ProviderRegistry.providers;

@@ -1134,6 +1134,8 @@ export function needsSecondCredential(providerId: string): boolean {
     providerId === 'sub2api' || providerId === 'devin' || providerId === 'bedrock' ||
     providerId === 'clawrouter' || providerId === 'doubao' ||
     providerId === 'minimax' ||
+    // 必填：FLORA Workspace ID / Future AGI Secret Key / Cosmic Project ID
+    providerId === 'flora' || providerId === 'futureagi' || providerId === 'cosmic' ||
     // 可选：站点（qoder.com / qoder.com.cn；空 = 按粘贴内容自动路由）
     providerId === 'qoder';
 }
@@ -1154,6 +1156,15 @@ export function secondCredentialHint(providerId: string): string {
   }
   if (providerId === 'qoder') {
     return LT('可选：站点（qoder.com 或 qoder.com.cn，默认自动识别）');
+  }
+  if (providerId === 'flora') {
+    return LT('必填：FLORA Workspace ID（ws_…）');
+  }
+  if (providerId === 'futureagi') {
+    return LT('必填：Secret Key（与 API Key 配对）');
+  }
+  if (providerId === 'cosmic') {
+    return LT('必填：Project ID');
   }
 
   return LT('可选：组织 / 账号 ID');

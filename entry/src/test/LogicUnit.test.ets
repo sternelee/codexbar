@@ -17,6 +17,20 @@ import { nousLane } from '../main/ets/providers/MoreProviders3';
 import { qoderRouteSites } from '../main/ets/providers/MoreProviders3';
 import { moneyNumber } from '../main/ets/providers/MoreProviders7';
 import { abliterationWindow, sonioxMoney, sonioxMonthlyResetMs } from '../main/ets/providers/MoreProviders8';
+import {
+  aerostackCounter,
+  cosmicLimit,
+  devpassMoney,
+  devpassPlanLabel,
+  futureagiAmount,
+  futureagiDate,
+  isoResetMs,
+  microDollars,
+  munitoPeriods,
+  sofyaRows,
+  tavilyCount,
+  tavilyRows
+} from '../main/ets/providers/MoreProviders9';
 import { deepseekCostText, deepseekCountText, deepseekDetailSections, deepseekMonthlyUsage,
   deepseekPlatformUsage, siliconflowErrorText, siliconflowCnErrorText, SILICONFLOW_HOSTS } from '../main/ets/providers/ApiKeyProviders';
 import { HttpResult } from '../main/ets/net/Http';
@@ -2842,6 +2856,77 @@ const EXTRA_REGION_JSON = `{"region":"ap-1"}`;
       expect(abliterationWindow(-1, 0)).assertEqual(null);
       expect(abliterationWindow(10, -1)).assertEqual(null);
       expect(abliterationWindow(NaN, 0)).assertEqual(null);
+    });
+
+    it('Tenth_batch_api_key_providers', 0, () => {
+      // 微美元整数 → 美元（TrustedRouter）
+      expect(microDollars(2500000)).assertEqual(2.5);
+      expect(microDollars(0)).assertEqual(0);
+      expect(microDollars(-1)).assertEqual(null);
+      expect(microDollars(1.5)).assertEqual(null);
+      expect(microDollars('100')).assertEqual(null);
+      expect(microDollars(null)).assertEqual(null);
+      // ISO 时间串（Sofya / Munito / DevPass 共用）：合法带小数与时区、非法日期（2 月 30 日）
+      expect(isoResetMs('2026-12-01T00:00:00Z')).assertEqual(Date.UTC(2026, 11, 1));
+      expect(isoResetMs('2026-12-01T08:30:00.123+08:00')).assertEqual(Date.UTC(2026, 11, 1, 0, 30) + 123);
+      expect(isoResetMs('2026-02-30T00:00:00Z')).assertEqual(0);
+      expect(isoResetMs('2026-12-01')).assertEqual(0);
+      expect(isoResetMs('')).assertEqual(0);
+      // Sofya 三池：缺的跳过、至少一行、负数/非数字解析失败
+      const sofyaFull = sofyaRows(parseJson('{"credits":12.5,"plan_credits":null,"purchased_credits":3}') as Record<string, Json>);
+      expect(sofyaFull != null).assertTrue();
+      expect(sofyaFull!.length).assertEqual(2);
+      expect(sofyaFull![0].label).assertEqual('可用积分');
+      expect(sofyaRows(parseJson('{"credits":-1}') as Record<string, Json>)).assertEqual(null);
+      expect(sofyaRows(parseJson('{"plan_credits":"x"}') as Record<string, Json>)).assertEqual(null);
+      expect(sofyaRows(parseJson('{}') as Record<string, Json>)).assertEqual(null);
+      // Munito periods：只取 day / month，其余 kind 跳过；限额可空；非法 spent 整体失败
+      const mOk = munitoPeriods(parseJson('{"periods":[{"period":"day","spent_usd":"1.5","limit_usd":10},' +
+        '{"period":"week","spent_usd":"9"},{"period":"month","spent_usd":20}]}') as Record<string, Json>);
+      expect(mOk != null).assertTrue();
+      expect(mOk!.day != null && mOk!.day!.spent).assertEqual(1.5);
+      expect(mOk!.day!.limit).assertEqual(10);
+      expect(mOk!.month != null && mOk!.month!.spent).assertEqual(20);
+      expect(mOk!.month!.limit).assertEqual(null);
+      expect(munitoPeriods(parseJson('{"periods":[{"period":"day","spent_usd":"-1"}]}') as Record<string, Json>)).assertEqual(null);
+      expect(munitoPeriods(parseJson('{"periods":"nope"}') as Record<string, Json>)).assertEqual(null);
+      expect(munitoPeriods(parseJson('{}') as Record<string, Json>)).assertEqual(null);
+      // Tavily 计数与行：limit 为 null 时 unlimited 决定是否出「无限」行
+      expect(tavilyCount(100)).assertEqual(100);
+      expect(tavilyCount(-1)).assertEqual(null);
+      expect(tavilyCount(1.5)).assertEqual(null);
+      expect(tavilyRows(30, 100, false).length).assertEqual(3);
+      expect(tavilyRows(30, null, true).length).assertEqual(2);
+      expect(tavilyRows(30, null, true)[1].value).assertEqual('无限');
+      expect(tavilyRows(30, null, false).length).assertEqual(1);
+      // DevPass：纯数字串；计划名首字母大写
+      expect(devpassMoney('12.50')).assertEqual(12.5);
+      expect(devpassMoney('0')).assertEqual(0);
+      expect(devpassMoney(12)).assertEqual(null);
+      expect(devpassMoney('-1')).assertEqual(null);
+      expect(devpassMoney('1e3')).assertEqual(null);
+      expect(devpassPlanLabel('lite')).assertEqual('Lite');
+      expect(devpassPlanLabel('')).assertEqual('');
+      // Future AGI：金额非负有限；日期支持纯日期与带时间
+      expect(futureagiAmount(10)).assertEqual(10);
+      expect(futureagiAmount(-1)).assertEqual(null);
+      expect(futureagiAmount('10')).assertEqual(null);
+      expect(futureagiDate('2026-12-01')).assertEqual(Date.UTC(2026, 11, 1));
+      expect(futureagiDate('2026-12-01T00:00:00Z')).assertEqual(Date.UTC(2026, 11, 1));
+      expect(futureagiDate('2026/12/01')).assertEqual(0);
+      // Aerostack 计数器三态：缺省 null / 非法 undefined / 合法数值
+      expect(aerostackCounter(null)).assertEqual(null);
+      expect(aerostackCounter(undefined)).assertEqual(null);
+      expect(aerostackCounter(1000)).assertEqual(1000);
+      expect(aerostackCounter(1.5) === undefined).assertTrue();
+      expect(aerostackCounter(-1) === undefined).assertTrue();
+      // Cosmic 额度："1.5M" / "200k" / "100" / "unlimited" / 非法
+      expect(cosmicLimit(1000)).assertEqual(1000);
+      expect(cosmicLimit('1.5M')).assertEqual(1500000);
+      expect(cosmicLimit('200k')).assertEqual(200000);
+      expect(cosmicLimit('100')).assertEqual(100);
+      expect(cosmicLimit('unlimited') === undefined).assertTrue();
+      expect(cosmicLimit(null)).assertEqual(null);
     });
   });
 }

@@ -140,6 +140,24 @@ export function iconFileFor(providerId: string): string | null {
       return 'soniox.svg';
     case 'atlascloud':
       return 'atlascloud.svg';
+    case 'sofya':
+      return 'sofya.svg';
+    case 'munito':
+      return 'munito.svg';
+    case 'trustedrouter':
+      return 'trustedrouter.svg';
+    case 'tavily':
+      return 'tavily.svg';
+    case 'devpass':
+      return 'devpass.svg';
+    case 'flora':
+      return 'flora.svg';
+    case 'futureagi':
+      return 'futureagi.svg';
+    case 'aerostack':
+      return 'aerostack.svg';
+    case 'cosmic':
+      return 'cosmic.svg';
     case 'copilot':
       return 'copilot.svg';
     case 'doubao':

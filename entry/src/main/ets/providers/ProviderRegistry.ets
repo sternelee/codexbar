@@ -72,6 +72,17 @@ import {
   createTripoProvider
 } from './MoreProviders8';
 import {
+  createAerostackProvider,
+  createCosmicProvider,
+  createDevPassProvider,
+  createFloraProvider,
+  createFutureAgiProvider,
+  createMunitoProvider,
+  createSofyaProvider,
+  createTavilyProvider,
+  createTrustedRouterProvider
+} from './MoreProviders9';
+import {
   createAmpProvider,
   createAzureOpenAIProvider,
   createCopilotProvider,
@@ -166,6 +177,15 @@ export class ProviderRegistry {
         createTripoProvider(),
         createSonioxProvider(),
         createAtlasCloudProvider(),
+        createSofyaProvider(),
+        createMunitoProvider(),
+        createTrustedRouterProvider(),
+        createTavilyProvider(),
+        createDevPassProvider(),
+        createFloraProvider(),
+        createFutureAgiProvider(),
+        createAerostackProvider(),
+        createCosmicProvider(),
       ];
     }
     return ProviderRegistry.providers;

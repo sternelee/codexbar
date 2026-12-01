@@ -44,7 +44,9 @@ import {
   MiniMaxBillingRecord,
   t3chatFindCustomerData,
   zaiDisambiguateWindowTitles,
-  zaiLimitWindow
+  zaiLimitWindow,
+  zaiPickPrimaryWindow,
+  zaiPickSecondaryWindow
 } from '../main/ets/providers/MoreProviders2';
 import {
   elevenLabsLoginMethod,
@@ -385,17 +387,28 @@ export default function logicUnitTest() {
     });
 
     it('Zai_limit_window', 0, () => {
-      // 5 小时 TIME_LIMIT：百分比 + 重置时间（unix 秒）
+      // 真实形态：z.ai Coding Plan 的 5 小时窗口是 TOKENS_LIMIT unit=3(小时) number=5 → 300 分钟
       const five: Record<string, Object> = JSON.parse(
-        '{"type":"TIME_LIMIT","unit":5,"number":5,"percentage":42,"usage":1000,"remaining":580,"nextResetTime":1758000000}'
+        '{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":42,"usage":1000,"remaining":580,"nextResetTime":1758000000}'
       ) as Record<string, Object>;
       const w = zaiLimitWindow(five);
       expect(w != null).assertTrue();
       if (w != null) {
-        expect(w.title).assertEqual('5 小时窗口');
+        expect(w.title).assertEqual('Token 配额');
         expect(Math.round(w.window.usedPercent)).assertEqual(42);
+        // nextResetTime 已过期（2025-09），≤ now+5h1m，视为可信保留
         expect(w.window.resetsAt).assertEqual(1758000000000);
       }
+      // 5 小时计划的 nextResetTime 超过 now+5h1m → 接口返回的是周重置，丢弃（对照上游 resetIsPlausible）
+      const farReset: Record<string, Object> = JSON.parse(
+        `{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":42,"nextResetTime":${Math.floor(Date.now() / 1000) + 3 * 86400}}`
+      ) as Record<string, Object>;
+      expect(zaiLimitWindow(farReset)!.window.resetsAt).assertEqual(0);
+      // TIME_LIMIT 不受 5 小时守卫影响（上游 isFiveHourPlan 要求 type !== TIME_LIMIT）
+      const timeFar: Record<string, Object> = JSON.parse(
+        `{"type":"TIME_LIMIT","unit":3,"number":5,"percentage":42,"nextResetTime":${Math.floor(Date.now() / 1000) + 3 * 86400}}`
+      ) as Record<string, Object>;
+      expect(zaiLimitWindow(timeFar)!.window.resetsAt).assertEqual((Math.floor(Date.now() / 1000) + 3 * 86400) * 1000);
       // Token 配额：unit=3(小时)、number=8
       const tokens: Record<string, Object> = JSON.parse(
         '{"type":"TOKENS_LIMIT","unit":3,"number":8,"percentage":10}'
@@ -408,6 +421,23 @@ export default function logicUnitTest() {
       // 未知类型拒绝
       const bad: Record<string, Object> = JSON.parse('{"type":"OTHER","unit":1,"number":1}') as Record<string, Object>;
       expect(zaiLimitWindow(bad)).assertEqual(null);
+    });
+
+    it('Zai_primary_secondary_pick', 0, () => {
+      // 典型 Coding Plan：5 小时 TOKENS + 周 TOKENS + MCP TIME_LIMIT
+      const types = ['TOKENS_LIMIT', 'TOKENS_LIMIT', 'TIME_LIMIT'];
+      const minutes = [300, 10080, 0];
+      expect(zaiPickPrimaryWindow(types, minutes)).assertEqual(0);   // 最短 TOKENS → 主
+      expect(zaiPickSecondaryWindow(types, minutes)).assertEqual(1); // 最长 TOKENS → 次
+      // 只有一个 TOKENS：主有，次无
+      expect(zaiPickPrimaryWindow(['TIME_LIMIT', 'TOKENS_LIMIT'], [0, 300])).assertEqual(1);
+      expect(zaiPickSecondaryWindow(['TIME_LIMIT', 'TOKENS_LIMIT'], [0, 300])).assertEqual(-1);
+      // 没有 TOKENS：取最后一个 TIME_LIMIT 当主
+      expect(zaiPickPrimaryWindow(['TIME_LIMIT', 'TIME_LIMIT'], [0, 0])).assertEqual(1);
+      expect(zaiPickSecondaryWindow(['TIME_LIMIT', 'TIME_LIMIT'], [0, 0])).assertEqual(-1);
+      // 空
+      expect(zaiPickPrimaryWindow([], [])).assertEqual(-1);
+      expect(zaiPickSecondaryWindow([], [])).assertEqual(-1);
     });
 
     it('Zai_duplicate_window_titles', 0, () => {

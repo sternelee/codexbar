@@ -1244,7 +1244,12 @@ export function zaiLimitWindow(limit: Record<string, Json>): NamedRateWindow | n
   percent = Math.max(0, Math.min(100, percent));
   const windowMinutes = zaiWindowMinutes(unit, number);
   const resetSec = optNum(limit, 'nextResetTime');
-  const resets = resetSec != null && resetSec > 0 ? resetSec * 1000 : 0;
+  // 对照上游 zai.js：5 小时 Coding Plan 的 nextResetTime 不可信——接口常返回周重置的时间，
+  // 超过「现在 + 5 小时 + 1 分钟」就丢弃（宁可不显示倒计时，也不显示错的，且不猜时区修正）
+  const isFiveHourPlan = type !== 'TIME_LIMIT' && windowMinutes === 300;
+  const resetIsPlausible = !isFiveHourPlan ||
+    (resetSec != null && resetSec * 1000 <= Date.now() + (5 * 3600 + 60) * 1000);
+  const resets = resetSec != null && resetSec > 0 && resetIsPlausible ? resetSec * 1000 : 0;
 
   let title: string;
   if (type === 'TIME_LIMIT') {
@@ -1265,6 +1270,49 @@ export function zaiLimitWindow(limit: Record<string, Json>): NamedRateWindow | n
   }
   const w = makeWindow(percent, resets, true);
   return { id: `zai_${type}_${unit}_${number}`, title: title, window: w };
+}
+
+/**
+ * 主窗口索引（对照上游 primaryLimit = tokenLimits[0] || timeLimit）：
+ * TOKENS/CREDIT 按时长升序取最短（5 小时 = 300 分钟），没有则取最后一个 TIME_LIMIT；
+ * 都没有返回 -1。
+ */
+export function zaiPickPrimaryWindow(types: string[], minutes: number[]): number {
+  const tokenIdx = zaiSortedTokenIndices(types, minutes);
+  if (tokenIdx.length > 0) {
+    return tokenIdx[0];
+  }
+  let last = -1;
+  for (let i = 0; i < types.length; i++) {
+    if (types[i] === 'TIME_LIMIT') {
+      last = i;
+    }
+  }
+  return last;
+}
+
+/**
+ * 次窗口索引（对照上游 tokenLimit = tokenLimits[last]，且 tokenLimits ≥ 2 才出）：
+ * TOKENS/CREDIT 按时长升序取最长；不足两个返回 -1。
+ */
+export function zaiPickSecondaryWindow(types: string[], minutes: number[]): number {
+  const tokenIdx = zaiSortedTokenIndices(types, minutes);
+  return tokenIdx.length >= 2 ? tokenIdx[tokenIdx.length - 1] : -1;
+}
+
+/** TOKENS/CREDIT 类窗口按时长升序的索引列表（无时长的排最后） */
+function zaiSortedTokenIndices(types: string[], minutes: number[]): number[] {
+  const idx: number[] = [];
+  for (let i = 0; i < types.length; i++) {
+    if (types[i] === 'TOKENS_LIMIT' || types[i] === 'CREDIT_LIMIT') {
+      idx.push(i);
+    }
+  }
+  return idx.sort((a, b) => {
+    const am = minutes[a] > 0 ? minutes[a] : 999999;
+    const bm = minutes[b] > 0 ? minutes[b] : 999999;
+    return am - bm;
+  });
 }
 
 class ZaiProvider implements UsageProvider {
@@ -1315,6 +1363,8 @@ class ZaiProvider implements UsageProvider {
 
     const windows: NamedRateWindow[] = [];
     const windowLabels: string[] = [];
+    const windowTypes: string[] = [];
+    const windowMinutesList: number[] = [];
     for (let i = 0; i < limits.length && windows.length < 6; i++) {
       const l = asObj(limits[i]);
       if (l == null) {
@@ -1324,25 +1374,17 @@ class ZaiProvider implements UsageProvider {
       if (w != null) {
         windows.push(w);
         windowLabels.push(zaiWindowDurationLabel(num(l, 'unit', 0), num(l, 'number', 0)));
+        windowTypes.push(str(l, 'type'));
+        windowMinutesList.push(zaiWindowMinutes(num(l, 'unit', 0), num(l, 'number', 0)));
       }
     }
-    // 主窗口：优先 5 小时（300 分钟）窗口
-    let primary: RateWindow | null = null;
-    let secondary: RateWindow | null = null;
-    for (let i = 0; i < windows.length; i++) {
-      const title = windows[i].title;
-      if (primary == null && title === LT('5 小时窗口')) {
-        primary = windows[i].window;
-        continue;
-      }
-      if (secondary == null && title.indexOf(LT('周')) >= 0) {
-        secondary = windows[i].window;
-      }
-    }
-    if (primary == null && windows.length > 0) {
-      primary = windows[0].window;
-    }
-    const extras: NamedRateWindow[] = windows.filter(w => w.window !== primary && w.window !== secondary);
+    // 主次窗口对照上游 zai.js：TOKENS/CREDIT 按时长升序 → 最短的当主窗口（5 小时 = 300 分钟），
+    // 最长的当次窗口（周 / 月）；TIME_LIMIT 只进附加窗口（MCP），不参与主次
+    const primaryIdx = zaiPickPrimaryWindow(windowTypes, windowMinutesList);
+    const secondaryIdx = zaiPickSecondaryWindow(windowTypes, windowMinutesList);
+    const primary = primaryIdx >= 0 ? windows[primaryIdx].window : (windows.length > 0 ? windows[0].window : null);
+    const secondary = secondaryIdx >= 0 && secondaryIdx !== primaryIdx ? windows[secondaryIdx].window : null;
+    const extras: NamedRateWindow[] = windows.filter((w, i) => i !== primaryIdx && i !== secondaryIdx);
 
     // 同类配额出现多个窗口（如 5 小时 + 更长周期的 TOKENS_LIMIT）时，
     // 标题带上时长区分，否则详情页会出现两张「Token 配额」卡片

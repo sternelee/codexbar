@@ -2965,6 +2965,15 @@ const EXTRA_REGION_JSON = `{"region":"ap-1"}`;
       const unknownHard = aixyBudgets([parseJson(mk('x', true, 10, 'unavailable'))!], 'k1', keyObj);
       expect(unknownHard![0].known).assertFalse();
       expect(unknownHard![0].window.usageKnown).assertFalse();
+      // known=false 时字段缺省可放过，但格式错（非数字串）仍要失败（对照插件 number() 任何情况都解析）
+      const unknownMissing = parseJson(`{"id":"x2","scope":"project","interval":"monthly","enforcement":"hard",` +
+        `"shared":false,"limit_usd":100,"applies_to":[{"api_key_id":"k1","project_id":"p1"}],` +
+        `"availability":{"status":"unavailable"},"spend_status":"available"}`)!;
+      expect(aixyBudgets([unknownMissing], 'k1', keyObj) != null).assertTrue();
+      const unknownBad = parseJson(mk('x3', true, 10, 'unavailable'))! as Record<string, Json>;
+      // hard 预算读 availability.spent_usd，不是顶层
+      (unknownBad['availability'] as Record<string, Json>)['spent_usd'] = 'abc';
+      expect(aixyBudgets([unknownBad], 'k1', keyObj)).assertEqual(null);
       // 归属不匹配 → 整体失败
       const foreign = parseJson(mk('y', true, 10))! as Record<string, Json>;
       const applies = foreign['applies_to'] as Json[];

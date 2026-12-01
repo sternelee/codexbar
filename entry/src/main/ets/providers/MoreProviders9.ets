@@ -231,7 +231,6 @@ class MunitoProvider implements UsageProvider {
         displayText: Format.money(costPeriod.spent, 'USD'),
         period: month != null ? LT('本月') : LT('今日'),
         limit: costPeriod.limit ?? 0,
-        balanceText: costPeriod.limit != null && costPeriod.limit > 0 ? Format.money(costPeriod.spent, 'USD') : undefined,
       };
     }
     snap.identity = {
@@ -869,8 +868,9 @@ class FutureAgiProvider implements UsageProvider {
     snap.secondaryLabel = LT('网关请求');
     if (aiCredits != null) {
       snap.providerCost = {
+        // 对照插件：cost 只有 period 与 used（预计费用），没有余额概念
         remaining: 0,
-        used: 0,
+        used: totalCost,
         currency: 'USD',
         displayText: Format.money(totalCost, 'USD'),
         period: LT('预计费用'),

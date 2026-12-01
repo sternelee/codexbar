@@ -338,6 +338,7 @@ class SonioxProvider implements UsageProvider {
       null
     );
     snap.providerCost = {
+      // 发票计费没有「余额」概念（对照插件 balance: undefined），remaining 归 0 且不出余额行
       remaining: rawInvoice ? 0 : available,
       used: used,
       currency: 'USD',
@@ -345,11 +346,6 @@ class SonioxProvider implements UsageProvider {
       period: LT('本月'),
       limit: budget,
     };
-    if (rawInvoice) {
-      // 发票计费没有「余额」概念，剩余额度显示为「—」
-      snap.providerCost.balanceText = '—';
-      snap.providerCost.displayText = Format.money(used, 'USD');
-    }
     const rows: ProviderDetailRow[] = [
       { label: rawInvoice ? LT('发票计费') : LT('预付费'), value: 'USD' },
     ];

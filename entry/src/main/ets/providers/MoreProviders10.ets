@@ -326,10 +326,14 @@ export function aixyBudgets(list: Json[], keyID: string, key: Record<string, Jso
       return null;
     }
     const known = hard ? availStatus === 'available' : spendStatus === 'available';
-    const spent = known ? aixyNumber(hard ? availability['spent_usd'] : b['spend_usd']) : 0;
-    const reserved = known ? aixyNumber(hard ? availability['reserved_usd'] : 0) : 0;
-    const remaining = known ? aixyNumber(hard ? availability['remaining_usd'] : b['remaining_usd']) : 0;
-    if (spent == null || reserved == null || remaining == null) {
+    // 对照插件：格式错（null）任何时候都失败；缺字段（undefined）只在 known 时失败
+    const spent = aixyNumber(hard ? availability['spent_usd'] : b['spend_usd']);
+    const reserved = hard ? aixyNumber(availability['reserved_usd']) : 0;
+    const remaining = aixyNumber(hard ? availability['remaining_usd'] : b['remaining_usd']);
+    if (spent === null || reserved === null || remaining === null) {
+      return null;
+    }
+    if (known && (spent === undefined || reserved === undefined || remaining === undefined)) {
       return null;
     }
     const used = known ? spent! + reserved! : 0;
@@ -349,9 +353,10 @@ export function aixyBudgets(list: Json[], keyID: string, key: Record<string, Jso
       title: title,
       known: known,
       hard: hard,
-      spent: spent!,
-      reserved: reserved!,
-      remaining: remaining!,
+      // known=false 时 spent/reserved/remaining 允许缺省，明细只显示「不可用」，这里归 0
+      spent: spent ?? 0,
+      reserved: reserved ?? 0,
+      remaining: remaining ?? 0,
       limit: limit,
       used: used,
       window: makeWindow(known ? pct(used, limit) : 0, resetsAt ?? 0, known),

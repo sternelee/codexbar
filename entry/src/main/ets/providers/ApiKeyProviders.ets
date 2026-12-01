@@ -1371,7 +1371,11 @@ export function siliconflowErrorText(resp: HttpResult): string {
  *  其余状态码走通用文案。 */
 export function siliconflowCnErrorText(resp: HttpResult): string {
   if (resp.code === 410) {
-    return `${LT('SiliconFlow 国内站余额接口已由官方停止服务，暂无替代 API；这不表示 API Key 无效（')}${siliconflowErrorText(resp)}${LT('）')}`;
+    // 括号里带上服务端 code（如 20092），用户反馈时可直接引用官方错误码
+    const root = asObj(resp.json());
+    const code = root != null ? optNum(root, 'code') : null;
+    const codeText = code != null ? `code ${code} · ` : '';
+    return `${LT('SiliconFlow 国内站余额接口已由官方停止服务，暂无替代 API；这不表示 API Key 无效（')}${codeText}${siliconflowErrorText(resp)}${LT('）')}`;
   }
   return siliconflowErrorText(resp);
 }

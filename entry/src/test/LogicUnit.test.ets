@@ -16,6 +16,7 @@ import { chutesWindow, manusLanes, perplexityLanes, perplexityPools } from '../m
 import { nousLane } from '../main/ets/providers/MoreProviders3';
 import { qoderRouteSites } from '../main/ets/providers/MoreProviders3';
 import { moneyNumber } from '../main/ets/providers/MoreProviders7';
+import { abliterationWindow, sonioxMoney, sonioxMonthlyResetMs } from '../main/ets/providers/MoreProviders8';
 import { deepseekCostText, deepseekCountText, deepseekDetailSections, deepseekMonthlyUsage,
   deepseekPlatformUsage, siliconflowErrorText, siliconflowCnErrorText, SILICONFLOW_HOSTS } from '../main/ets/providers/ApiKeyProviders';
 import { HttpResult } from '../main/ets/net/Http';
@@ -2789,12 +2790,18 @@ const EXTRA_REGION_JSON = `{"region":"ap-1"}`;
 
     it('Qoder_cookie_site_routing', 0, () => {
       // 裸 Cookie / cURL 捕获 / HTTP 报文 → 自动路由到对应站点
-      expect(qoderRouteSites('session=abc; domain=qoder.com.cn'))
-        .assertEqual(['https://qoder.com.cn']);
-      expect(qoderRouteSites('curl https://qoder.com/account/usage -H "Cookie: a=1"'))
-        .assertEqual(['https://qoder.com']);
-      expect(qoderRouteSites('GET /account/usage HTTP/1.1\nHost: qoder.com.cn'))
-        .assertEqual(['https://qoder.com.cn']);
+      // （hypium 的 assertEqual 对数组比引用，这里逐元素断言）
+      const cn = qoderRouteSites('session=abc; domain=qoder.com.cn');
+      expect(cn != null).assertTrue();
+      expect(cn!.length).assertEqual(1);
+      expect(cn![0]).assertEqual('https://qoder.com.cn');
+      const intl = qoderRouteSites('curl https://qoder.com/account/usage -H "Cookie: a=1"');
+      expect(intl != null).assertTrue();
+      expect(intl!.length).assertEqual(1);
+      expect(intl![0]).assertEqual('https://qoder.com');
+      const cn2 = qoderRouteSites('GET /account/usage HTTP/1.1\nHost: qoder.com.cn');
+      expect(cn2 != null).assertTrue();
+      expect(cn2![0]).assertEqual('https://qoder.com.cn');
       expect(qoderRouteSites('token=xyz')).assertEqual(null);
       // 两个站都出现（矛盾）→ 回退双站轮询
       expect(qoderRouteSites('a=1; domain=qoder.com; b=2; domain=qoder.com.cn')).assertEqual(null);
@@ -2807,6 +2814,34 @@ const EXTRA_REGION_JSON = `{"region":"ap-1"}`;
       expect(moneyNumber('abc')).assertEqual(null);
       expect(moneyNumber(null)).assertEqual(null);
       expect(moneyNumber('1.2.3')).assertEqual(null);
+    });
+
+    it('Ninth_batch_balance_providers', 0, () => {
+      // Soniox 金额：字符串数字（余额可负、预算/用量不可负）
+      expect(sonioxMoney('12.5', false)).assertEqual(12.5);
+      expect(sonioxMoney(' 0 ', false)).assertEqual(0);
+      expect(sonioxMoney('-3.25', true)).assertEqual(-3.25);
+      expect(sonioxMoney('-3.25', false)).assertEqual(null);
+      expect(sonioxMoney('abc', false)).assertEqual(null);
+      expect(sonioxMoney(null, false)).assertEqual(null);
+      expect(sonioxMoney('1.2.3', false)).assertEqual(null);
+      expect(sonioxMoney('$5', false)).assertEqual(null);
+      // Soniox 月度重置：该月 1 日 UTC 的下一个月同日
+      expect(sonioxMonthlyResetMs('2026-11')).assertEqual(Date.UTC(2026, 11, 1));
+      expect(sonioxMonthlyResetMs('2026-12')).assertEqual(Date.UTC(2027, 0, 1));
+      expect(sonioxMonthlyResetMs('2026-13')).assertEqual(0);
+      expect(sonioxMonthlyResetMs('2026-1')).assertEqual(0);
+      expect(sonioxMonthlyResetMs('')).assertEqual(0);
+      // abliteration.ai Credits 泳道：总额 > 0 才出窗口，百分比截断到 [0,100]
+      const w1 = abliterationWindow(10, 2.5);
+      expect(w1 != null).assertTrue();
+      expect(w1!.usedPercent).assertEqual(25);
+      const w2 = abliterationWindow(10, 15);
+      expect(w2!.usedPercent).assertEqual(100);
+      expect(abliterationWindow(0, 0)).assertEqual(null);
+      expect(abliterationWindow(-1, 0)).assertEqual(null);
+      expect(abliterationWindow(10, -1)).assertEqual(null);
+      expect(abliterationWindow(NaN, 0)).assertEqual(null);
     });
   });
 }

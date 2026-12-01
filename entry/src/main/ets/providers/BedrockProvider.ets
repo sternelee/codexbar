@@ -213,7 +213,8 @@ export function bedrockDailyCostList(json: Json): BedrockDailyCost[] {
     }
     out.push({
       date: date,
-      cost: Math.round(bedrockGroupsCost(asArray(result['Groups'])) * 100) / 100,
+      // 四舍五入到分：加微量容差再 round，避免 1.005*100=100.4999… 被舍成 100（显示少一分）
+      cost: Math.round(bedrockGroupsCost(asArray(result['Groups'])) * 100 + 1e-6) / 100,
     });
   }
   return out;

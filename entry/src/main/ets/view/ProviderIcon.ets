@@ -130,6 +130,16 @@ export function iconFileFor(providerId: string): string | null {
       return 'trae.svg';
     case 'vercel':
       return 'vercel.svg';
+    case 'fal':
+      return 'fal.svg';
+    case 'abliteration':
+      return 'abliteration.svg';
+    case 'tripo':
+      return 'tripo.svg';
+    case 'soniox':
+      return 'soniox.svg';
+    case 'atlascloud':
+      return 'atlascloud.svg';
     case 'copilot':
       return 'copilot.svg';
     case 'doubao':

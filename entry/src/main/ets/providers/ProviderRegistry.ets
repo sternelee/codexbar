@@ -64,6 +64,14 @@ import {
 import { createAlibabaCodingPlanProvider, createFactoryProvider } from './MoreProviders6';
 import { createTraeCnProvider, createVercelProvider, createZedProvider } from './MoreProviders7';
 import {
+  createAbliterationProvider,
+  createAtlasCloudProvider,
+  createFalProvider,
+  createLinkupProvider,
+  createSonioxProvider,
+  createTripoProvider
+} from './MoreProviders8';
+import {
   createAmpProvider,
   createAzureOpenAIProvider,
   createCopilotProvider,
@@ -152,6 +160,12 @@ export class ProviderRegistry {
         createTraeCnProvider(),
         createZedProvider(),
         createVercelProvider(),
+        createFalProvider(),
+        createLinkupProvider(),
+        createAbliterationProvider(),
+        createTripoProvider(),
+        createSonioxProvider(),
+        createAtlasCloudProvider(),
       ];
     }
     return ProviderRegistry.providers;

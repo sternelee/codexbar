@@ -345,10 +345,12 @@ function qoderCountHost(text: string, host: string): number {
     if (idx < 0) {
       break;
     }
-    // 后随字符必须是端口、路径或结束，防止 qoder.com.cn 被当成 qoder.com
+    // 后随字符必须是端口、路径、Cookie 分号、空白或结束，防止 qoder.com.cn 被当成 qoder.com
     const next = idx + host.length;
     const boundary = next >= text.length || text.charAt(next) === ':' ||
-      text.charAt(next) === '/' || text.charAt(next) === '"' || text.charAt(next) === "'";
+      text.charAt(next) === '/' || text.charAt(next) === '"' || text.charAt(next) === "'" ||
+      text.charAt(next) === ';' || text.charAt(next) === ' ' || text.charAt(next) === '\t' ||
+      text.charAt(next) === '\n' || text.charAt(next) === '\r';
     if (boundary) {
       count += 1;
     }

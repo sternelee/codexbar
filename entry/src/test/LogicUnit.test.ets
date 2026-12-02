@@ -387,28 +387,33 @@ export default function logicUnitTest() {
     });
 
     it('Zai_limit_window', 0, () => {
-      // 真实形态：z.ai Coding Plan 的 5 小时窗口是 TOKENS_LIMIT unit=3(小时) number=5 → 300 分钟
+      // 上游真实 fixture（ProviderPluginDetailsParityTests.zaiQuota）：nextResetTime 是 13 位 epoch 毫秒
       const five: Record<string, Object> = JSON.parse(
-        '{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":42,"usage":1000,"remaining":580,"nextResetTime":1758000000}'
+        '{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":25,"nextResetTime":1785816000000}'
       ) as Record<string, Object>;
       const w = zaiLimitWindow(five);
       expect(w != null).assertTrue();
       if (w != null) {
         expect(w.title).assertEqual('Token 配额');
-        expect(Math.round(w.window.usedPercent)).assertEqual(42);
-        // nextResetTime 已过期（2025-09），≤ now+5h1m，视为可信保留
-        expect(w.window.resetsAt).assertEqual(1758000000000);
+        expect(Math.round(w.window.usedPercent)).assertEqual(25);
+        // 毫秒原样使用，不再 ×1000；1785816000000 = 2026-08-02 已过去，≤ now+5h1m 视为可信
+        expect(w.window.resetsAt).assertEqual(1785816000000);
       }
+      // 周窗口（unit=6 number=1 → 10080 分钟）不受 5 小时守卫影响，远未来也保留
+      const weekly: Record<string, Object> = JSON.parse(
+        `{"type":"TOKENS_LIMIT","unit":6,"number":1,"percentage":9,"nextResetTime":${Date.now() + 5 * 86400000}}`
+      ) as Record<string, Object>;
+      expect(zaiLimitWindow(weekly)!.window.resetsAt).assertEqual(Date.now() + 5 * 86400000);
       // 5 小时计划的 nextResetTime 超过 now+5h1m → 接口返回的是周重置，丢弃（对照上游 resetIsPlausible）
       const farReset: Record<string, Object> = JSON.parse(
-        `{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":42,"nextResetTime":${Math.floor(Date.now() / 1000) + 3 * 86400}}`
+        `{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":42,"nextResetTime":${Date.now() + 3 * 86400000}}`
       ) as Record<string, Object>;
       expect(zaiLimitWindow(farReset)!.window.resetsAt).assertEqual(0);
       // TIME_LIMIT 不受 5 小时守卫影响（上游 isFiveHourPlan 要求 type !== TIME_LIMIT）
       const timeFar: Record<string, Object> = JSON.parse(
-        `{"type":"TIME_LIMIT","unit":3,"number":5,"percentage":42,"nextResetTime":${Math.floor(Date.now() / 1000) + 3 * 86400}}`
+        `{"type":"TIME_LIMIT","unit":3,"number":5,"percentage":42,"nextResetTime":${Date.now() + 3 * 86400000}}`
       ) as Record<string, Object>;
-      expect(zaiLimitWindow(timeFar)!.window.resetsAt).assertEqual((Math.floor(Date.now() / 1000) + 3 * 86400) * 1000);
+      expect(zaiLimitWindow(timeFar)!.window.resetsAt).assertEqual(Date.now() + 3 * 86400000);
       // Token 配额：unit=3(小时)、number=8
       const tokens: Record<string, Object> = JSON.parse(
         '{"type":"TOKENS_LIMIT","unit":3,"number":8,"percentage":10}'

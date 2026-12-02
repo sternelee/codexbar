@@ -1243,13 +1243,14 @@ export function zaiLimitWindow(limit: Record<string, Json>): NamedRateWindow | n
   }
   percent = Math.max(0, Math.min(100, percent));
   const windowMinutes = zaiWindowMinutes(unit, number);
-  const resetSec = optNum(limit, 'nextResetTime');
+  // nextResetTime 是 epoch 毫秒（对照 docs/zai.md 与 ctx.date.unixMillis 毫秒透传），不能再乘 1000
+  const resetMs = optNum(limit, 'nextResetTime');
   // 对照上游 zai.js：5 小时 Coding Plan 的 nextResetTime 不可信——接口常返回周重置的时间，
   // 超过「现在 + 5 小时 + 1 分钟」就丢弃（宁可不显示倒计时，也不显示错的，且不猜时区修正）
   const isFiveHourPlan = type !== 'TIME_LIMIT' && windowMinutes === 300;
   const resetIsPlausible = !isFiveHourPlan ||
-    (resetSec != null && resetSec * 1000 <= Date.now() + (5 * 3600 + 60) * 1000);
-  const resets = resetSec != null && resetSec > 0 && resetIsPlausible ? resetSec * 1000 : 0;
+    (resetMs != null && resetMs <= Date.now() + (5 * 3600 + 60) * 1000);
+  const resets = resetMs != null && resetMs > 0 && resetIsPlausible ? resetMs : 0;
 
   let title: string;
   if (type === 'TIME_LIMIT') {

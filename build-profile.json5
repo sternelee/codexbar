@@ -1,6 +1,20 @@
 {
   "app": {
-    "signingConfigs": [],
+    "signingConfigs": [
+      {
+        "name": "default",
+        "type": "HarmonyOS",
+        "material": {
+          "certpath": "/Users/sternelee/.ohos/config/default_CodexBar_sJVke9Y5rpf3sdWnpzOMOewehWg30iM-vIXtYIdK7BU=.cer",
+          "keyAlias": "debugKey",
+          "keyPassword": "00000019CEBFF78AC7DFBFD6F4F78E73D7D87011D962D70E8E26C4F925C5CDF9EEAD251E99026F0844",
+          "profile": "/Users/sternelee/.ohos/config/default_CodexBar_sJVke9Y5rpf3sdWnpzOMOewehWg30iM-vIXtYIdK7BU=.p7b",
+          "signAlg": "SHA256withECDSA",
+          "storeFile": "/Users/sternelee/.ohos/config/default_CodexBar_sJVke9Y5rpf3sdWnpzOMOewehWg30iM-vIXtYIdK7BU=.p12",
+          "storePassword": "00000019768C428FEC98CCEE89E9605D9810002E502532023E8927AB8AE7360CA39D71AC2BF4A1D3FC"
+        }
+      }
+    ],
     "products": [
       {
         "name": "default",

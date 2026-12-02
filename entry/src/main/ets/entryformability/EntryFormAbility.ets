@@ -14,6 +14,7 @@ import { Want } from '@kit.AbilityKit';
 import { Settings } from '../store/Settings';
 import { AppStore } from '../store/AppStore';
 import { WidgetDataStore, widgetDisplayedIds } from '../store/WidgetData';
+import { providerHasCredential } from '../model/Models';
 import { asObj, parseJson } from '../net/Json';
 import { L } from '../common/I18n';
 
@@ -99,7 +100,7 @@ export default class EntryFormAbility extends FormExtensionAbility {
     const targets: string[] = [];
     for (let i = 0; i < displayed.length; i++) {
       const s = store.find(displayed[i]);
-      if (s != null && s.setting.enabled && s.setting.credential.length > 0) {
+      if (s != null && s.setting.enabled && providerHasCredential(displayed[i], s.setting)) {
         targets.push(displayed[i]);
       }
     }
@@ -107,7 +108,7 @@ export default class EntryFormAbility extends FormExtensionAbility {
       // 兜底：卡片暂无可渲染条目时刷新全部已配置凭证的服务商
       for (let i = 0; i < store.states.length; i++) {
         const s = store.states[i];
-        if (s.setting.enabled && s.setting.credential.length > 0) {
+        if (s.setting.enabled && providerHasCredential(s.descriptor.id, s.setting)) {
           targets.push(s.descriptor.id);
         }
       }

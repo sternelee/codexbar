@@ -11,7 +11,8 @@
 
 import { util } from '@kit.ArkTS';
 import { Http } from '../net/Http';
-import { asArray, asObj, bool, Json, num, optNum, optStr, str } from '../net/Json';
+import { asArray, asObj, bool, Json, num, optNum, optStr, parseJson, str } from '../net/Json';
+import { normalizeCookieHeader } from '../common/Cookie';
 import {
   AuthKind,
   makeWindow,
@@ -34,13 +35,150 @@ import { LT } from '../common/I18n';
 // HuggingFace
 // ---------------------------------------------------------------------------
 
+const HF_USER_AGENT = 'CodexBar';
+
+/** 只接受有限非负数字（对照插件 number()：字符串 / 布尔 / null 都算格式错误） */
+function hfNumber(value: Json): number | null {
+  if (typeof value !== 'number') {
+    return null;
+  }
+  const n = value as number;
+  if (!isFinite(n) || n < 0) {
+    return null;
+  }
+  return n;
+}
+
+/** HTML 实体解码（对照插件 decode()：未知实体 / 非法码点整块判失败） */
+function hfDecodeEntities(raw: string): string | null {
+  let out = '';
+  let i = 0;
+  while (i < raw.length) {
+    const amp = raw.indexOf('&', i);
+    if (amp < 0) {
+      out += raw.substring(i);
+      break;
+    }
+    out += raw.substring(i, amp);
+    const semi = raw.indexOf(';', amp + 1);
+    if (semi < 0) {
+      out += raw.substring(amp);
+      break;
+    }
+    const name = raw.substring(amp + 1, semi);
+    let code = -1;
+    if (name === 'amp') {
+      out += '&';
+    } else if (name === 'apos') {
+      out += '\'';
+    } else if (name === 'gt') {
+      out += '>';
+    } else if (name === 'lt') {
+      out += '<';
+    } else if (name === 'nbsp') {
+      out += '\u00a0';
+    } else if (name === 'quot') {
+      out += '"';
+    } else if (/^#x[0-9a-f]+$/i.test(name)) {
+      code = parseInt(name.substring(2), 16);
+    } else if (/^#[0-9]+$/.test(name)) {
+      code = Number(name.substring(1));
+    } else {
+      return null;
+    }
+    if (code >= 0) {
+      if (!Number.isInteger(code) || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) {
+        return null;
+      }
+      out += String.fromCodePoint(code);
+    }
+    i = semi + 1;
+  }
+  return out;
+}
+
+/**
+ * 从 Billing 页 HTML 解析预付费钱包余额（对照插件 huggingface.ts 的 wallet 分支）：
+ * - 所有 `<div data-props="…">` 里的 JSON；
+ * - `entity.currentBalanceUsd` 优先（entity.type 必须是 user，且只能出现一次）；
+ * - 否则回退旧版 `invoiceCreditsCents`（安全整数、分 → 美元，且只能出现一次）；
+ * - 缺失 / 歧义 / 非法一律返回 null（HuggingFace 的 Credits 分组只是可选项）。
+ */
+export function hfWalletBalanceFromHtml(html: string): number | null {
+  const current: number[] = [];
+  const legacy: Json[] = [];
+  const tagRe = /<div\b[^>]*>/gi;
+  const propsRe = /\bdata-props\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i;
+  let tag: RegExpExecArray | null = tagRe.exec(html);
+  while (tag != null) {
+    const props = propsRe.exec(tag[0]);
+    if (props != null) {
+      const encoded = props[1] ?? props[2] ?? props[3] ?? '';
+      const decoded = hfDecodeEntities(encoded);
+      if (decoded == null) {
+        return null;
+      }
+      const payload = asObj(parseJson(decoded));
+      if (payload == null) {
+        // 非对象 / 数组 / 无关 data-props：跳过（对照插件只处理 object 载荷）
+        tag = tagRe.exec(html);
+        continue;
+      }
+      const entity = asObj(payload['entity']);
+      if (entity != null && entity['currentBalanceUsd'] !== undefined) {
+        if (entity['type'] !== 'user') {
+          return null;
+        }
+        const balance = hfNumber(entity['currentBalanceUsd']);
+        if (balance == null) {
+          return null;
+        }
+        current.push(balance);
+      }
+      if (payload['invoiceCreditsCents'] !== undefined) {
+        // 与插件一致：先收集原始值，只有没有 current 候选时再校验 / 换算
+        legacy.push(payload['invoiceCreditsCents']);
+      }
+    }
+    tag = tagRe.exec(html);
+  }
+  if (current.length > 0) {
+    return current.length === 1 ? current[0] : null;
+  }
+  if (legacy.length !== 1) {
+    return null;
+  }
+  const cents = hfNumber(legacy[0]);
+  if (cents == null || !Number.isSafeInteger(cents)) {
+    return null;
+  }
+  return cents / 100;
+}
+
+/** whoami-v2 的归属 ID：只认 type=user 且 id 为非空字符串（对照插件 userID()） */
+export function hfUserId(profile: Record<string, Json> | null): string {
+  if (profile == null || profile['type'] !== 'user') {
+    return '';
+  }
+  const id = profile['id'];
+  if (typeof id !== 'string') {
+    return '';
+  }
+  const text = id as string;
+  return text.trim().length > 0 ? text : '';
+}
+
+function hfTrim(value: string | null): string {
+  return value == null ? '' : value.trim();
+}
+
 class HuggingFaceProvider implements UsageProvider {
   descriptor: ProviderDescriptor = {
     id: 'huggingface',
     title: 'HuggingFace',
     authKind: AuthKind.API_KEY,
     accentColor: '#FFD21E',
-    authHint: LT('粘贴 HuggingFace Token（需 Billing 读权限）'),
+    authHint: LT('粘贴 HuggingFace Token（需 Billing 读权限）；可选第二栏填 huggingface.co 会话 Cookie 以读取预付费余额'),
     authUrl: 'https://huggingface.co/settings/tokens',
   };
 
@@ -77,14 +215,18 @@ class HuggingFaceProvider implements UsageProvider {
     const limit = (optNum(inference, 'limitNanoUsd') ?? 0) / 1e9;
     const requests = optNum(inference, 'numRequests');
 
-    let primary: RateWindow | null = null;
-    if (limit > 0) {
-      primary = makeWindow(Math.min(100, (billable / limit) * 100), 0, true);
-    }
-    const snap = UsageSnapshot.success(primary, null, null);
+    // 对照插件：usage-v2 的报告区间不是配额重置；Spending limit 只作为明细，
+    // 不凭空生成主窗口（limit 不是「额度池」）。
+    const snap = UsageSnapshot.success(null, null, null);
     snap.providerCost = {
-      remaining: Math.max(0, limit - billable), used: billable, currency: 'USD',
+      // remaining 表示「可花费余额」；HuggingFace 的 API 只给消费额，钱包余额未知时用 -1，
+      // 避免统计页把「未知」记成真实 0；网页会话解析成功后替换为真实余额。
+      remaining: -1,
+      used: billable,
+      currency: 'USD',
       displayText: Format.money(billable, 'USD'),
+      period: 'This month',
+      limit: limit > 0 ? limit : undefined,
     };
     // Inference Providers 分组（对照插件 rows：计费额、总量、包含额度、消费上限、请求数）
     const rows: ProviderDetailRow[] = [
@@ -132,6 +274,67 @@ class HuggingFaceProvider implements UsageProvider {
             { label: 'GPU time remaining', value: minutes(current) },
           ],
         });
+      }
+    }
+
+    // 身份（尽力而为）：whoami-v2 的 type=user / id 同时用于钱包归属校验
+    let apiUserId = '';
+    const whoamiResp = await Http.get('https://huggingface.co/api/whoami-v2', headers);
+    if (whoamiResp.ok) {
+      const profile = asObj(whoamiResp.json());
+      apiUserId = hfUserId(profile);
+      if (profile != null) {
+        const username = hfTrim(optStr(profile, 'name'));
+        const email = hfTrim(optStr(profile, 'email'));
+        let loginMethod = '';
+        const isPro = profile['isPro'];
+        if (typeof isPro === 'boolean') {
+          loginMethod = (isPro as boolean) ? 'PRO' : 'Free';
+        }
+        if (username.length > 0 || email.length > 0 || loginMethod.length > 0) {
+          snap.identity = {
+            accountEmail: email,
+            accountOrganization: username,
+            loginMethod: loginMethod,
+          };
+        }
+      }
+    }
+
+    // Credits 分组（对照插件 wallet 分支）：需要网页会话 Cookie，
+    // 且浏览器侧 whoami 必须与 API Token 的 user id 完全一致，避免把别家账户余额挂到本账户。
+    const cookie = normalizeCookieHeader(setting.credential2);
+    if (apiUserId.length > 0 && cookie.length > 0) {
+      const webHeaders: Record<string, string> = {
+        'cookie': cookie,
+        'accept': 'text/html',
+        'user-agent': HF_USER_AGENT,
+      };
+      const billingResp = await Http.get('https://huggingface.co/settings/billing', webHeaders);
+      const contentType = billingResp.headers['content-type'] ?? '';
+      if (billingResp.ok && contentType.toLowerCase().indexOf('text/html') >= 0) {
+        const balance = hfWalletBalanceFromHtml(billingResp.body);
+        if (balance != null) {
+          const browserHeaders: Record<string, string> = {
+            'cookie': cookie,
+            'accept': 'application/json',
+            'user-agent': HF_USER_AGENT,
+          };
+          const browserWhoami = await Http.get('https://huggingface.co/api/whoami-v2', browserHeaders);
+          if (browserWhoami.ok) {
+            const browserProfile = asObj(browserWhoami.json());
+            if (hfUserId(browserProfile) === apiUserId) {
+              sections.push({
+                title: 'Credits',
+                rows: [{ label: 'Prepaid balance', value: Format.money(balance, 'USD') }],
+              });
+              if (snap.providerCost != null) {
+                snap.providerCost.balanceText = Format.money(balance, 'USD');
+                snap.providerCost.remaining = balance;
+              }
+            }
+          }
+        }
       }
     }
     snap.details = sections;

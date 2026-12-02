@@ -3,7 +3,7 @@
  * 持有全部服务商的展示状态并编排刷新；UI 层通过 version 触发重建。
  */
 
-import { applyWindowLabels, ProviderState, ProviderSetting, UsageSnapshot } from '../model/Models';
+import { applyWindowLabels, providerHasCredential, ProviderState, ProviderSetting, UsageSnapshot } from '../model/Models';
 import { ProviderRegistry } from '../providers/ProviderRegistry';
 import { UsageProvider } from '../providers/ProviderBase';
 import { Settings } from './Settings';
@@ -78,7 +78,7 @@ export class AppStore {
    * 同权重内保持注册表顺序（sort 稳定）。
    */
   static configuredRank(s: ProviderState): number {
-    if (s.setting.credential.length === 0) {
+    if (!providerHasCredential(s.descriptor.id, s.setting)) {
       return 0;
     }
     return s.setting.enabled ? 2 : 1;
@@ -104,7 +104,7 @@ export class AppStore {
       if (state.snapshot != null && !state.snapshot.ok) {
         state.snapshot = null;
       }
-      if (state.setting.enabled && state.setting.credential.length > 0) {
+      if (state.setting.enabled && providerHasCredential(providerId, state.setting)) {
         // 强制重新查询：即使上一次查询仍在进行，也以刚保存的凭证为准
         this.refreshOne(providerId, true);
       } else {
@@ -119,7 +119,7 @@ export class AppStore {
     const state = this.find(providerId);
     if (state != null) {
       state.setting = Settings.provider(providerId);
-      if (state.setting.credential.length > 0) {
+      if (providerHasCredential(providerId, state.setting)) {
         this.refreshOne(providerId, true);
       } else {
         this.bump();
@@ -243,7 +243,7 @@ export class AppStore {
     const tasks: Promise<void>[] = [];
     for (let i = 0; i < this.states.length; i++) {
       const s = this.states[i];
-      if (s.setting.enabled && s.setting.credential.length > 0) {
+      if (s.setting.enabled && providerHasCredential(s.descriptor.id, s.setting)) {
         tasks.push(this.refreshOne(s.descriptor.id));
       }
     }

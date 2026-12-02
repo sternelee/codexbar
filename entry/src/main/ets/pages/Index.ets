@@ -3,7 +3,7 @@
  * 服务商用量卡片列表：用量条 + 重置倒计时 + 余额 + 下拉刷新。
  */
 
-import { primaryDisplayWindow, ProviderState, RateWindow } from '../model/Models';
+import { primaryDisplayWindow, providerHasCredential, ProviderState, RateWindow } from '../model/Models';
 import { AppStore } from '../store/AppStore';
 import { Theme } from '../common/Theme';
 import { Format } from '../common/Format';
@@ -117,7 +117,7 @@ struct Index {
     if (s.loading) {
       return L('查询中…', 'Loading…');
     }
-    if (s.setting.enabled && s.setting.credential.length === 0) {
+    if (s.setting.enabled && !providerHasCredential(s.descriptor.id, s.setting)) {
       return L('未配置凭证', 'No credential');
     }
     const snap = s.snapshot;
@@ -316,7 +316,7 @@ struct Index {
       }
 
       // 未配置提示
-      if (!s.loading && s.setting.credential.length === 0) {
+      if (!s.loading && !providerHasCredential(s.descriptor.id, s.setting)) {
         Row({ space: Theme.gapXs }) {
           Text('🔑')
             .fontSize(Theme.fsCaption)

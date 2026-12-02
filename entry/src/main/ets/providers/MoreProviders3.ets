@@ -14,6 +14,8 @@
 
 import { Http } from '../net/Http';
 import { asArray, asObj, bool, Json, num, optNum, optStr, str } from '../net/Json';
+import { CookiePair, normalizeCookieHeader, parseCookiePairs } from '../common/Cookie';
+import { decodeJwtPayload } from '../common/OAuth';
 import {
   AuthKind,
   makeWindow,
@@ -25,11 +27,12 @@ import {
   ProviderDetailSection,
   ProviderSetting,
   RateWindow,
+  rowProgress,
   UsageSnapshot
 } from '../model/Models';
 import { UsageProvider } from './ProviderBase';
 import { Format } from '../common/Format';
-import { LT } from '../common/I18n';
+import { L, LT } from '../common/I18n';
 
 function pickNum(o: Record<string, Json>, keys: string[]): number | null {
   for (let i = 0; i < keys.length; i++) {
@@ -373,21 +376,209 @@ function firstOfObj(o: Record<string, Json>, keys: string[]): Json {
 // Venice
 // ---------------------------------------------------------------------------
 
+const VENICE_SESSION_COOKIE = '__venice-auth.session-token';
+const VENICE_CLERK_PREFIX = '__session_';
+const VENICE_ANONYMOUS_TYPES: string[] = ['anonymous', 'anon', 'guest', 'unauthenticated', 'logged_out'];
+
+/** 有限非负数字（数字或数字串；对照 Swift finiteNonNegative） */
+function veniceFiniteNonNegative(value: Json): number | null {
+  let n: number | null = null;
+  if (typeof value === 'number') {
+    n = value as number;
+  } else if (typeof value === 'string') {
+    const text = (value as string).trim();
+    if (text.length === 0) {
+      return null;
+    }
+    const parsed = Number(text);
+    n = isNaN(parsed) ? null : parsed;
+  }
+  if (n == null || !isFinite(n) || n < 0) {
+    return null;
+  }
+  return n;
+}
+
+/**
+ * 从粘贴内容里挑出 Venice 会话 Cookie（对照 VeniceCookieHeader.header）：
+ * 1. `__venice-auth.session-token` 精确名优先；
+ * 2. 分片 `.0` / `.1` … 必须从 0 连续，重组为一条；
+ * 3. Clerk 的 `__session` / `__session_*` 作为回退（`__session` 优先）。
+ * 只用会话 Cookie，不把 `_ga` / `cf_clearance` 等一起发出去。
+ */
+export function veniceSessionCookieHeader(raw: string): string {
+  const text = normalizeCookieHeader(raw);
+  if (text.length === 0) {
+    return '';
+  }
+  if (text.indexOf('=') < 0) {
+    // 裸令牌：按生产会话 Cookie 名补齐（移动端常见粘贴方式）
+    return `${VENICE_SESSION_COOKIE}=${text}`;
+  }
+  const pairs: CookiePair[] = parseCookiePairs(text);
+  let exactValue = '';
+  let clerkName = '';
+  let clerkValue = '';
+  const chunks: Map<number, string> = new Map<number, string>();
+  for (let i = 0; i < pairs.length; i++) {
+    const name = pairs[i].name.trim();
+    const value = pairs[i].value.trim();
+    if (name.length === 0 || value.length === 0) {
+      continue;
+    }
+    if (name === '__session' || (name.startsWith(VENICE_CLERK_PREFIX) &&
+      name.length > VENICE_CLERK_PREFIX.length)) {
+      if (clerkName.length === 0 || name === '__session') {
+        clerkName = name;
+        clerkValue = value;
+      }
+      continue;
+    }
+    if (name === VENICE_SESSION_COOKIE) {
+      exactValue = value;
+      continue;
+    }
+    const prefix = `${VENICE_SESSION_COOKIE}.`;
+    if (name.startsWith(prefix)) {
+      const indexText = name.substring(prefix.length);
+      if (!/^\d+$/.test(indexText)) {
+        continue;
+      }
+      chunks.set(Number(indexText), value);
+    }
+  }
+  if (exactValue.length > 0) {
+    return `${VENICE_SESSION_COOKIE}=${exactValue}`;
+  }
+  if (chunks.size > 0) {
+    let joined = '';
+    for (let i = 0; i < chunks.size; i++) {
+      const part = chunks.get(i);
+      if (part == null) {
+        return clerkValue.length > 0 ? `${clerkName}=${clerkValue}` : '';
+      }
+      joined += part;
+    }
+    return `${VENICE_SESSION_COOKIE}=${joined}`;
+  }
+  return clerkValue.length > 0 ? `${clerkName}=${clerkValue}` : '';
+}
+
+/**
+ * 把 Venice session JWT 的声明转成用量快照（对照 VeniceWebUsageFetcher.snapshot(fromClaims:)）：
+ * - exp 必须落在合理 Unix 秒区间且未过期（60 秒 skew）；
+ * - 匿名会话拒绝；
+ * - bundledCreditsUsage 必须有 usedThisCycle / monthlyRefillCredits，后者 > 0；
+ * - Used this cycle 行带进度条（源工程唯一一处网页版 progress）。
+ * 网页路径不生成主窗口；移动端额外用可用积分补一个余额卡，避免首页空卡片。
+ */
+export function veniceWebSnapshot(claims: Record<string, Json>, nowMs: number): UsageSnapshot {
+  const exp = veniceFiniteNonNegative(claims['exp']);
+  if (exp == null || exp < 1000000000 || exp > 4000000000 || exp * 1000 <= nowMs - 60000) {
+    return UsageSnapshot.failure(LT('凭证无效或已过期（网页会话已过期，请重新登录 venice.ai）'));
+  }
+  const userType = (optStr(claims, 'userType') ?? '').trim();
+  if (userType.length > 0 && VENICE_ANONYMOUS_TYPES.indexOf(userType.toLowerCase()) >= 0) {
+    return UsageSnapshot.failure(LT('匿名网页会话不可用，请登录 venice.ai'));
+  }
+  const usage = asObj(claims['bundledCreditsUsage']);
+  if (usage == null) {
+    return UsageSnapshot.failure(LT('响应缺少额度信息'));
+  }
+  const used = veniceFiniteNonNegative(usage['usedThisCycle']);
+  const refill = veniceFiniteNonNegative(usage['monthlyRefillCredits']);
+  if (used == null || refill == null || refill <= 0) {
+    return UsageSnapshot.failure(LT('响应缺少额度信息'));
+  }
+  const available = veniceFiniteNonNegative(usage['availableCredits']) ??
+    veniceFiniteNonNegative(claims['bundledCredits']);
+  const veniceCredits = veniceFiniteNonNegative(claims['veniceCredits']);
+  const tierCap = veniceFiniteNonNegative(usage['tierCap']);
+  let nextRefill = 0;
+  const nextRaw = veniceFiniteNonNegative(usage['nextRefillAt']);
+  if (nextRaw != null) {
+    const seconds = nextRaw / 1000;
+    if (seconds >= 1000000000 && seconds <= 4000000000) {
+      nextRefill = nextRaw;
+    }
+  }
+
+  const rows: ProviderDetailRow[] = [];
+  if (available != null) {
+    rows.push({ label: 'Subscription credits available', value: Format.creditsNumber(available) });
+  }
+  if (veniceCredits != null) {
+    rows.push({ label: 'Total credits available', value: Format.creditsNumber(veniceCredits) });
+  }
+  const usedRow: ProviderDetailRow = {
+    label: 'Used this cycle',
+    value: Format.creditsNumber(used),
+    secondary: `Monthly refill: ${Format.creditsNumber(refill)}`,
+  };
+  const progress = rowProgress(used, refill);
+  if (progress != null) {
+    usedRow.progress = progress;
+  }
+  rows.push(usedRow);
+  if (tierCap != null) {
+    rows.push({ label: 'Bank cap', value: Format.creditsNumber(tierCap) });
+  }
+  if (nextRefill > 0) {
+    rows.push({ label: 'Next refill', value: Format.resetIn(nextRefill - nowMs) });
+  }
+  if (userType.length > 0) {
+    rows.push({ label: 'Plan', value: userType });
+  }
+
+  const snap = UsageSnapshot.success(null, null, null);
+  snap.details = [{ title: 'Credits', rows: rows }];
+  const balance = veniceCredits ?? available;
+  if (balance != null) {
+    snap.providerCost = {
+      remaining: balance,
+      used: used,
+      currency: 'credits',
+      displayText: `${Format.creditsNumber(balance)} credits`,
+    };
+  }
+  return snap;
+}
+
 class VeniceProvider implements UsageProvider {
   descriptor: ProviderDescriptor = {
     id: 'venice',
     title: 'Venice',
     authKind: AuthKind.API_KEY,
     accentColor: '#E11D48',
-    authHint: LT('粘贴 Venice API Key'),
+    authHint: LT('粘贴 Venice API Key；可选第二栏填 venice.ai 会话 Cookie 以查看网页版 Credits 明细'),
     authUrl: 'https://venice.ai/settings/api',
   };
 
   async fetch(setting: ProviderSetting): Promise<UsageSnapshot> {
     const key = setting.credential.trim();
-    if (key.length === 0) {
-      return UsageSnapshot.failure(LT('未配置 API Key'));
+    const cookie = setting.credential2.trim();
+    if (key.length === 0 && cookie.length === 0) {
+      return UsageSnapshot.failure(LT('未配置 API Key 或网页会话'));
     }
+    if (key.length > 0) {
+      const apiSnap = await this.fetchApi(key);
+      if (!apiSnap.ok || cookie.length === 0) {
+        return apiSnap;
+      }
+      // 两者都填时：API Key 仍是主窗口/余额的权威，网页会话只补更细的 Credits 行
+      const webSnap = await this.fetchWeb(cookie);
+      if (webSnap.ok) {
+        apiSnap.details = webSnap.details;
+        if (apiSnap.providerCost == null && webSnap.providerCost != null) {
+          apiSnap.providerCost = webSnap.providerCost;
+        }
+      }
+      return apiSnap;
+    }
+    return this.fetchWeb(cookie);
+  }
+
+  private async fetchApi(key: string): Promise<UsageSnapshot> {
     const headers: Record<string, string> = {
       'authorization': `Bearer ${key}`,
       'accept': 'application/json',
@@ -441,6 +632,41 @@ class VeniceProvider implements UsageProvider {
     }
     snap.details = [{ title: 'Credits', rows: rows }];
     return snap;
+  }
+
+  private async fetchWeb(rawCookie: string): Promise<UsageSnapshot> {
+    const cookieHeader = veniceSessionCookieHeader(rawCookie);
+    if (cookieHeader.length === 0) {
+      return UsageSnapshot.failure(LT('未找到 Venice 会话 Cookie'));
+    }
+    const eq = cookieHeader.indexOf('=');
+    const cookieName = eq > 0 ? cookieHeader.substring(0, eq) : '';
+    const cookieValue = eq > 0 ? cookieHeader.substring(eq + 1) : cookieHeader;
+    const headers: Record<string, string> = {
+      'accept': 'application/json',
+    };
+    if (cookieName === VENICE_SESSION_COOKIE) {
+      headers['cookie'] = cookieHeader;
+    } else {
+      headers['authorization'] = `Bearer ${cookieValue}`;
+    }
+    const resp = await Http.get('https://outerface.venice.ai/api/user/session', headers);
+    if (resp.code === 401 || resp.code === 403) {
+      return UsageSnapshot.failure(L('凭证无效或已过期', 'Invalid credential or expired'));
+    }
+    if (!resp.ok) {
+      return UsageSnapshot.failure(resp.errorText());
+    }
+    const root = asObj(resp.json());
+    const token = root != null ? (optStr(root, 'token') ?? '').trim() : '';
+    if (token.length === 0) {
+      return UsageSnapshot.failure(L('凭证无效或已过期', 'Invalid credential or expired'));
+    }
+    const claims = decodeJwtPayload(token);
+    if (claims == null) {
+      return UsageSnapshot.failure(LT('响应解析失败'));
+    }
+    return veniceWebSnapshot(claims, Date.now());
   }
 }
 

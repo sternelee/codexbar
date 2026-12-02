@@ -7,8 +7,8 @@ import { parseJson, asObj, asArray, str, num, optNum, optStr, Json } from '../ma
 import { makeWindow, UsageSnapshot, RateWindow, ProviderDescriptor, ProviderDetailSection, ProviderSetting,
   ProviderState, AuthKind, applyWindowLabels, bindingQuotaLanesFor, bindingQuotaProjection, creditsHintFor, defaultReminder,
   extraFields, extraValue, isDefaultEnabledProvider, isPrimaryProvider, isWidgetSelectable, makeChart, MONTHLY_WINDOW_MINUTES,
-  needsSecondCredential, optionalDetailsFor, parseExtra, pct, primaryDisplayWindow,
-  progressPercent, ProviderCostSnapshot, replacedDetailRowsFor, rowProgress, setExtraValue, supportsCredits,
+  needsSecondCredential, optionalDetailsFor, parseExtra, pct, primaryDisplayWindow, providerHasCredential,
+  progressPercent, ProviderCostSnapshot, ProviderDetailRow, replacedDetailRowsFor, rowProgress, setExtraValue, supportsCredits,
   visibleDetails, WEEKLY_WINDOW_MINUTES, widgetHeroLane, windowLabelsFor
 } from '../main/ets/model/Models';
 import { parseDetailParam, DetailRouteParam } from '../main/ets/common/Nav';
@@ -32,6 +32,9 @@ import {
   tavilyRows
 } from '../main/ets/providers/MoreProviders9';
 import { aixyBudgets, aixyCount, aixyNumber, chatboxPool, exaMonthRange } from '../main/ets/providers/MoreProviders10';
+import { hfUserId, hfWalletBalanceFromHtml } from '../main/ets/providers/MoreProviders5';
+import { normalizeCookieHeader, parseCookiePairs } from '../main/ets/common/Cookie';
+import { veniceSessionCookieHeader, veniceWebSnapshot } from '../main/ets/providers/MoreProviders3';
 import { deepseekCostText, deepseekCountText, deepseekDetailSections, deepseekMonthlyUsage,
   deepseekPlatformUsage, siliconflowErrorText, siliconflowCnErrorText, SILICONFLOW_HOSTS } from '../main/ets/providers/ApiKeyProviders';
 import { HttpResult } from '../main/ets/net/Http';
@@ -42,6 +45,17 @@ import {
   minimaxCash,
   minimaxHasRecordBeforeWindow,
   MiniMaxBillingRecord,
+  minimaxLooksSignedOut,
+  minimaxWebPlanName,
+  minimaxWebPlanNameFromJson,
+  minimaxWebPointsBalanceFromJson,
+  minimaxWebServices,
+  minimaxWebServicesFromJson,
+  PoeEntry,
+  poeDailyPoints,
+  poeRecentRows,
+  poeSummaryRow,
+  poeSummarize,
   t3chatFindCustomerData,
   zaiDisambiguateWindowTitles,
   zaiLimitWindow,
@@ -52,6 +66,12 @@ import {
   elevenLabsLoginMethod,
   elevenLabsSlotWindows,
   ElevenLabsSlot,
+  ibmBobBobcoins,
+  ibmBobLimitTotal,
+  ibmBobRefreshMs,
+  ibmBobRegionalBase,
+  ibmBobTeamRow,
+  IBMBobTeamUsage,
   neuralWattQuota,
   neuralWattWindows,
   sub2APIWindows,
@@ -400,20 +420,22 @@ export default function logicUnitTest() {
         expect(w.window.resetsAt).assertEqual(1785816000000);
       }
       // 周窗口（unit=6 number=1 → 10080 分钟）不受 5 小时守卫影响，远未来也保留
+      const weeklyReset = Date.now() + 5 * 86400000;
       const weekly: Record<string, Object> = JSON.parse(
-        `{"type":"TOKENS_LIMIT","unit":6,"number":1,"percentage":9,"nextResetTime":${Date.now() + 5 * 86400000}}`
+        `{"type":"TOKENS_LIMIT","unit":6,"number":1,"percentage":9,"nextResetTime":${weeklyReset}}`
       ) as Record<string, Object>;
-      expect(zaiLimitWindow(weekly)!.window.resetsAt).assertEqual(Date.now() + 5 * 86400000);
+      expect(zaiLimitWindow(weekly)!.window.resetsAt).assertEqual(weeklyReset);
       // 5 小时计划的 nextResetTime 超过 now+5h1m → 接口返回的是周重置，丢弃（对照上游 resetIsPlausible）
-      const farReset: Record<string, Object> = JSON.parse(
-        `{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":42,"nextResetTime":${Date.now() + 3 * 86400000}}`
+      const farReset = Date.now() + 3 * 86400000;
+      const farResetJson: Record<string, Object> = JSON.parse(
+        `{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":42,"nextResetTime":${farReset}}`
       ) as Record<string, Object>;
-      expect(zaiLimitWindow(farReset)!.window.resetsAt).assertEqual(0);
+      expect(zaiLimitWindow(farResetJson)!.window.resetsAt).assertEqual(0);
       // TIME_LIMIT 不受 5 小时守卫影响（上游 isFiveHourPlan 要求 type !== TIME_LIMIT）
       const timeFar: Record<string, Object> = JSON.parse(
-        `{"type":"TIME_LIMIT","unit":3,"number":5,"percentage":42,"nextResetTime":${Date.now() + 3 * 86400000}}`
+        `{"type":"TIME_LIMIT","unit":3,"number":5,"percentage":42,"nextResetTime":${farReset}}`
       ) as Record<string, Object>;
-      expect(zaiLimitWindow(timeFar)!.window.resetsAt).assertEqual(Date.now() + 3 * 86400000);
+      expect(zaiLimitWindow(timeFar)!.window.resetsAt).assertEqual(farReset);
       // Token 配额：unit=3(小时)、number=8
       const tokens: Record<string, Object> = JSON.parse(
         '{"type":"TOKENS_LIMIT","unit":3,"number":8,"percentage":10}'
@@ -3024,6 +3046,327 @@ const EXTRA_REGION_JSON = `{"region":"ap-1"}`;
       expect(chatboxPool(parseJson('{"token_usage":10}') as Record<string, Json>, 'token_usage', 'token_limit')).assertEqual(null);
       expect(chatboxPool(null, 'token_usage', 'token_limit')).assertEqual(null);
       expect(chatboxPool(parseJson('{"token_usage":-1,"token_limit":100}') as Record<string, Json>, 'token_usage', 'token_limit')).assertEqual(null);
+    });
+
+    it('Poe_points_detail', 0, () => {
+      // 四条记录：最近 3 条进 Recent activity，每日点数按 UTC 聚合
+      const entries: PoeEntry[] = [
+        { dateMs: Date.UTC(2026, 7, 3, 16, 0), points: 8, model: 'claude-sonnet-4', usageType: 'chat', cost: 0.12 },
+        { dateMs: Date.UTC(2026, 7, 2, 16, 0), points: 5, model: 'gpt-5', usageType: 'chat' },
+        { dateMs: Date.UTC(2026, 7, 1, 16, 0), points: 2, model: 'gpt-5', usageType: 'api', cost: 0.03 },
+        { dateMs: Date.UTC(2026, 6, 31, 16, 0), points: 1, model: 'gemini', usageType: 'api' }
+      ];
+      const summary = poeSummarize(entries);
+      expect(summary.points).assertEqual(16);
+      expect(summary.requests).assertEqual(4);
+      expect(summary.hasCost).assertTrue();
+      expect(summary.cost.toFixed(2)).assertEqual('0.15');
+      const row = poeSummaryRow('Last 30 days', summary);
+      expect(row.value).assertEqual('16 points');
+      expect(row.secondary).assertEqual('4 requests · $0.15');
+      // 最近活动：第一条带时间前缀，最多 3 条
+      const recent = poeRecentRows(entries);
+      expect(recent.length).assertEqual(3);
+      expect(recent[0].label).assertEqual('Recent activity');
+      expect(recent[0].value).assertEqual('08-03 16:00 · claude-sonnet-4');
+      expect(recent[0].secondary).assertEqual('8 points');
+      expect(recent[1].label).assertEqual('08-02 16:00');
+      expect(recent[1].value).assertEqual('gpt-5');
+      // 每日点数：升序、同一天合并
+      const daily = poeDailyPoints(entries);
+      expect(daily.length).assertEqual(4);
+      expect(daily[0].label).assertEqual('2026-07-31');
+      expect(daily[0].value).assertEqual(1);
+      expect(daily[3].label).assertEqual('2026-08-03');
+      expect(daily[3].value).assertEqual(8);
+    });
+
+    it('IBMBob_team_budget', 0, () => {
+      // 区域域名：补 api. 前缀、只认 bob.ibm.com 子域
+      expect(ibmBobRegionalBase(null)).assertEqual('https://api.us-east.bob.ibm.com');
+      expect(ibmBobRegionalBase('eu-de.bob.ibm.com')).assertEqual('https://api.eu-de.bob.ibm.com');
+      expect(ibmBobRegionalBase('https://api.eu-de.bob.ibm.com')).assertEqual('https://api.eu-de.bob.ibm.com');
+      expect(ibmBobRegionalBase('evil.example')).assertEqual('');
+      expect(ibmBobRegionalBase('bob.ibm.com.evil.example')).assertEqual('');
+      expect(ibmBobRegionalBase('evil.example/x.bob.ibm.com')).assertEqual('');
+      expect(ibmBobRegionalBase('x@evil.example')).assertEqual('');
+      expect(ibmBobRegionalBase('us-east.bob.ibm.com:443')).assertEqual('');
+      expect(ibmBobRegionalBase('evil\\bob.ibm.com')).assertEqual('');
+      expect(ibmBobRegionalBase('evil%bob.ibm.com')).assertEqual('');
+      // refresh_at：Unix 秒 / ISO / 非法
+      expect(ibmBobRefreshMs(1788220800)).assertEqual(1788220800000);
+      expect(ibmBobRefreshMs('2026-09-01T00:00:00Z')).assertEqual(Date.parse('2026-09-01T00:00:00Z'));
+      expect(ibmBobRefreshMs('nope')).assertEqual(0);
+      expect(ibmBobRefreshMs(null)).assertEqual(0);
+      // Bobcoin 格式与逐人预算行
+      expect(ibmBobBobcoins(35)).assertEqual('35');
+      expect(ibmBobBobcoins(12.5)).assertEqual('12.50');
+      const team = new IBMBobTeamUsage();
+      team.instanceName = 'Personal';
+      team.teamName = 'Solo';
+      team.planName = 'Pro+';
+      team.used = 12.5;
+      team.limit = 80;
+      const detail = ibmBobTeamRow(team);
+      expect(detail.label).assertEqual('Personal · Solo');
+      expect(detail.value).assertEqual('12.50 / 80 Bobcoins');
+      expect(detail.secondary).assertEqual('Pro+');
+      const noLimit = new IBMBobTeamUsage();
+      noLimit.instanceName = 'Solo';
+      noLimit.teamName = 'Solo';
+      noLimit.used = 7;
+      const noLimitRow = ibmBobTeamRow(noLimit);
+      expect(noLimitRow.label).assertEqual('Solo');
+      expect(noLimitRow.value).assertEqual('7 Bobcoins used');
+      expect(noLimitRow.secondary == undefined).assertTrue();
+      const team2 = new IBMBobTeamUsage();
+      team2.limit = 120;
+      expect(ibmBobLimitTotal([team, team2])).assertEqual(200);
+      team2.limit = null;
+      expect(ibmBobLimitTotal([team, team2])).assertEqual(null);
+      expect(ibmBobLimitTotal([])).assertEqual(null);
+    });
+
+    it('HuggingFace_wallet_html', 0, () => {
+      const props = (json: string): string =>
+        `<div data-props="${json.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}"></div>`;
+      const current = '{"entity":{"type":"user","name":"unverified","currentBalanceUsd":12.345}}';
+      expect(hfWalletBalanceFromHtml(props(current))).assertEqual(12.345);
+      // 单引号属性 / 数字实体
+      expect(hfWalletBalanceFromHtml(`<div data-props='${current}'></div>`)).assertEqual(12.345);
+      expect(hfWalletBalanceFromHtml(props(current).replace(/&quot;/g, '&#34;'))).assertEqual(12.345);
+      expect(hfWalletBalanceFromHtml(props(current).replace(/&quot;/g, '&#x22;'))).assertEqual(12.345);
+      // 旧版分值；current 优先
+      expect(hfWalletBalanceFromHtml(props('{"invoiceCreditsCents":7250}'))).assertEqual(72.5);
+      expect(hfWalletBalanceFromHtml(props('{"invoiceCreditsCents":7250,"entity":{"type":"user","currentBalanceUsd":8.125}}')))
+        .assertEqual(8.125);
+      expect(hfWalletBalanceFromHtml(props('{"entity":{"type":"user","currentBalanceUsd":8.125},"invoiceCreditsCents":"bad"}')))
+        .assertEqual(8.125);
+      expect(hfWalletBalanceFromHtml(props(current) + props('{"invoiceCreditsCents":"bad"}')))
+        .assertEqual(12.345);
+      expect(hfWalletBalanceFromHtml(props('{"entity":{"type":"user","currentBalanceUsd":0}}'))).assertEqual(0);
+      // 非法 / 歧义 / 不相关都返回 null
+      const invalid: string[] = [
+        '{"entity":{"type":"user","currentBalanceUsd":null},"invoiceCreditsCents":100}',
+        '{"entity":{"type":"user","currentBalanceUsd":"12.34"}}',
+        '{"entity":{"type":"user","currentBalanceUsd":true}}',
+        '{"entity":{"type":"user","currentBalanceUsd":-0.01}}',
+        '{"entity":{"type":"organization","currentBalanceUsd":12.34}}',
+        '{"invoiceCreditsCents":12.5}',
+        '{"invoiceCreditsCents":-1}',
+        '{"invoiceCreditsCents":9007199254740992}',
+        '{"invoiceCreditsCents":"100"}',
+        '{"entity":{"type":"user","usedNanoUsd":1234}}'
+      ];
+      for (let i = 0; i < invalid.length; i++) {
+        expect(hfWalletBalanceFromHtml(props(invalid[i]))).assertEqual(null);
+      }
+      expect(hfWalletBalanceFromHtml('<div>Credits remaining: $12.34</div>')).assertEqual(null);
+      expect(hfWalletBalanceFromHtml(props(current) + props(current))).assertEqual(null);
+      expect(hfWalletBalanceFromHtml(props('{"invoiceCreditsCents":100}') + props('{"invoiceCreditsCents":200}')))
+        .assertEqual(null);
+      expect(hfWalletBalanceFromHtml(props(current).replace('div', 'span'))).assertEqual(null);
+      expect(hfWalletBalanceFromHtml('<div data-props="{&quot;entity&quot;:"></div>')).assertEqual(null);
+      expect(hfWalletBalanceFromHtml(props(current).replace(/&quot;/g, '&invalid;'))).assertEqual(null);
+      expect(hfWalletBalanceFromHtml(props(current).replace(/&quot;/g, '&#xD800;'))).assertEqual(null);
+      // whoami 归属：只认 type=user 且 id 非空字符串
+      expect(hfUserId(parseJson('{"type":"user","id":"opaque-a"}') as Record<string, Json>)).assertEqual('opaque-a');
+      expect(hfUserId(parseJson('{"type":"org","id":"opaque-a"}') as Record<string, Json>)).assertEqual('');
+      expect(hfUserId(parseJson('{"type":"user","id":42}') as Record<string, Json>)).assertEqual('');
+      expect(hfUserId(parseJson('{"type":"user","id":"   "}') as Record<string, Json>)).assertEqual('');
+      expect(hfUserId(null)).assertEqual('');
+    });
+
+    it('Venice_web_credits', 0, () => {
+      // Cookie 选择：精确名优先 → 分片 → Clerk
+      expect(veniceSessionCookieHeader('__session=clerk; __venice-auth.session-token=legacy'))
+        .assertEqual('__venice-auth.session-token=legacy');
+      expect(veniceSessionCookieHeader('__venice-auth.session-token.1=b; __venice-auth.session-token.0=a; _ga=x'))
+        .assertEqual('__venice-auth.session-token=ab');
+      expect(veniceSessionCookieHeader('__session_synthetic=secondary; __session=primary'))
+        .assertEqual('__session=primary');
+      expect(veniceSessionCookieHeader('__venice-auth.session-token.0=a; __venice-auth.session-token.99=b'))
+        .assertEqual('');
+      expect(veniceSessionCookieHeader('__session=clerk; __venice-auth.session-token.0=a; __venice-auth.session-token.99=b'))
+        .assertEqual('__session=clerk');
+      expect(veniceSessionCookieHeader('opaque-session')).assertEqual('__venice-auth.session-token=opaque-session');
+      expect(veniceSessionCookieHeader('foo=bar')).assertEqual('');
+      // cURL / Cookie: 头规整（与 HuggingFace 共用）
+      expect(normalizeCookieHeader("-H 'Cookie: a=1; b=2'")).assertEqual('a=1; b=2');
+      expect(parseCookiePairs('a=1; bad; b=2').length).assertEqual(2);
+
+      const claims = (): Record<string, Json> => {
+        const usage = parseJson('{"availableCredits":9100,"monthlyRefillCredits":22500,' +
+          '"nextRefillAt":1790056735422,"tierCap":67500,"usedThisCycle":13400}')! as Record<string, Json>;
+        const out = parseJson('{"userType":"MAX","bundledCredits":9100,"veniceCredits":9600,' +
+          '"exp":1893456000}')! as Record<string, Json>;
+        out['bundledCreditsUsage'] = usage;
+        return out;
+      };
+      const now = Date.UTC(2026, 8, 1);
+      const snap = veniceWebSnapshot(claims(), now);
+      expect(snap.ok).assertTrue();
+      expect(snap.primary == null).assertTrue();
+      expect(snap.details.length).assertEqual(1);
+      const rows: ProviderDetailRow[] = snap.details[0].rows;
+      expect(rows[0].label).assertEqual('Subscription credits available');
+      expect(rows[0].value).assertEqual('9,100');
+      expect(rows[1].label).assertEqual('Total credits available');
+      expect(rows[1].value).assertEqual('9,600');
+      expect(rows[2].label).assertEqual('Used this cycle');
+      expect(rows[2].value).assertEqual('13,400');
+      expect(rows[2].secondary).assertEqual('Monthly refill: 22,500');
+      expect(rows[2].progress!.used).assertEqual(13400);
+      expect(rows[2].progress!.total).assertEqual(22500);
+      expect(rows[3].label).assertEqual('Bank cap');
+      expect(rows[3].value).assertEqual('67,500');
+      expect(rows[4].label).assertEqual('Next refill');
+      expect(rows[5].label).assertEqual('Plan');
+      expect(rows[5].value).assertEqual('MAX');
+      expect(snap.providerCost!.displayText).assertEqual('9,600 credits');
+      // 过期 / 匿名 / 缺额度 / 负数
+      const expired = claims();
+      expired['exp'] = 1600000000;
+      expect(veniceWebSnapshot(expired, now).ok).assertFalse();
+      const anonymous = claims();
+      anonymous['userType'] = 'ANONYMOUS';
+      expect(veniceWebSnapshot(anonymous, now).ok).assertFalse();
+      const missing = claims();
+      missing['bundledCreditsUsage'] = parseJson('{}');
+      expect(veniceWebSnapshot(missing, now).ok).assertFalse();
+      const negative = claims();
+      (negative['bundledCreditsUsage'] as Record<string, Json>)['usedThisCycle'] = -1;
+      expect(veniceWebSnapshot(negative, now).ok).assertFalse();
+      // 0 用量是合法新周期
+      const zero = claims();
+      (zero['bundledCreditsUsage'] as Record<string, Json>)['usedThisCycle'] = 0;
+      const zeroSnap = veniceWebSnapshot(zero, now);
+      expect(zeroSnap.ok).assertTrue();
+      expect(zeroSnap.details[0].rows[2].value).assertEqual('0');
+      // 第二次凭证可独立查询（Venice），HuggingFace 仍必须有主 Token
+      const veniceSetting: ProviderSetting = {
+        enabled: true, credential: '', credential2: '__session=x', extraConfig: ''
+      };
+      expect(providerHasCredential('venice', veniceSetting)).assertTrue();
+      expect(needsSecondCredential('venice')).assertTrue();
+      const hfSetting: ProviderSetting = {
+        enabled: true, credential: '', credential2: 'session=x', extraConfig: ''
+      };
+      expect(providerHasCredential('huggingface', hfSetting)).assertFalse();
+      expect(needsSecondCredential('huggingface')).assertTrue();
+    });
+
+    it('MiniMax_web_quota', 0, () => {
+      const now = Date.UTC(2026, 8, 1, 12, 0, 0);
+      const startSec = Math.floor(now / 1000) - 3600;
+      const endSec = startSec + 5 * 3600;
+      const weekStartSec = Math.floor(now / 1000) - 86400;
+      const weekEndSec = weekStartSec + 7 * 86400;
+      const remains = '[' +
+        `{"model_name":"general","current_interval_total_count":1000,` +
+        `"current_interval_usage_count":800,"start_time":${startSec},"end_time":${endSec},` +
+        `"remains_time":3600,"current_interval_status":1,` +
+        `"current_weekly_total_count":5000,"current_weekly_usage_count":4500,` +
+        `"weekly_start_time":${weekStartSec},"weekly_end_time":${weekEndSec},"current_weekly_status":1},` +
+        `{"model_name":"video","current_interval_remaining_percent":75,"current_interval_status":1},` +
+        `{"model_name":"speech-hd","current_interval_total_count":0,` +
+        `"current_interval_usage_count":0,"current_interval_remaining_percent":100,"current_interval_status":3}` +
+        ']';
+      const payload = `{"props":{"pageProps":{"data":{"current_subscribe_title":"Token Plan Plus",` +
+        `"model_remains":${remains}}}}}`;
+      const html = `<html><body><script id="__NEXT_DATA__" type="application/json">${payload}</script></body></html>`;
+      const services = minimaxWebServices(html, now);
+      // 排序：text 主泳道 → 周窗口 → 其他服务；status=3 的空占位被丢弃
+      expect(services.length).assertEqual(3);
+      expect(services[0].serviceType).assertEqual('general');
+      expect(services[0].windowType).assertEqual('5 hours');
+      expect(services[0].usage).assertEqual(200);
+      expect(services[0].limit).assertEqual(1000);
+      expect(services[0].percent).assertEqual(20);
+      expect(services[0].resetsAt).assertEqual(endSec * 1000);
+      expect(services[1].windowType).assertEqual('Weekly');
+      expect(services[1].usage).assertEqual(500);
+      expect(services[1].percent).assertEqual(10);
+      expect(services[2].serviceType).assertEqual('video');
+      expect(services[2].percent).assertEqual(25);
+      expect(services[2].limit).assertEqual(100);
+      // 百分比 schema：used_percent "40%" + total_percent 200 → 剩余 80% / 上限 200 / 已用 40
+      const pctRemains = `[{"model_name":"video","current_interval_used_percent":"40%",` +
+        `"current_interval_total_percent":200,"current_interval_status":1,"remains_time":7200000}]`;
+      const pctHtml = `<script id="__NEXT_DATA__" type="application/json">` +
+        `{"props":{"pageProps":{"data":{"model_remains":${pctRemains}}}}}</script>`;
+      const pctServices = minimaxWebServices(pctHtml, now);
+      expect(pctServices.length).assertEqual(1);
+      expect(pctServices[0].windowType).assertEqual('5 hours');
+      expect(pctServices[0].percent).assertEqual(20);
+      expect(pctServices[0].limit).assertEqual(200);
+      expect(pctServices[0].usage).assertEqual(40);
+      // remains_time 大于 1,000,000 时按毫秒 → 秒换算（2 小时）
+      expect(pctServices[0].resetsAt).assertEqual(now + 7200000);
+      // JSON 响应（content-type application/json）直接解析 model_remains
+      const json = parseJson(`{"data":{"currentPlanTitle":"Token Plan Max","points_balance":1234.5,` +
+        `"model_remains":${pctRemains}}}`);
+      const jsonServices = minimaxWebServicesFromJson(json, now);
+      expect(jsonServices.length).assertEqual(1);
+      expect(jsonServices[0].usage).assertEqual(40);
+      expect(minimaxWebPlanNameFromJson(json)).assertEqual('Token Plan Max');
+      expect(minimaxWebPointsBalanceFromJson(json)).assertEqual(1234.5);
+      expect(minimaxWebPlanNameFromJson(parseJson(
+        '{"data":{"currentComboCard":{"title":"Combo Plus"},"model_remains":[{"model_name":"general","current_interval_remaining_percent":10}]}}')))
+        .assertEqual('Combo Plus');
+      // percent schema 下 status 3 的文本主泳道视为 Unlimited
+      const unlimitedRemains = `[{"model_name":"general","current_interval_used_percent":10,` +
+        `"current_interval_status":3}]`;
+      const unlimitedHtml = `<script id="__NEXT_DATA__" type="application/json">` +
+        `{"props":{"pageProps":{"data":{"model_remains":${unlimitedRemains}}}}}</script>`;
+      const unlimitedServices = minimaxWebServices(unlimitedHtml, now);
+      expect(unlimitedServices.length).assertEqual(1);
+      expect(unlimitedServices[0].unlimited).assertTrue();
+      // 无标题时：文本主泳道 + 空视频占位 → 推断 Plus
+      const plusHtml = `<script id="__NEXT_DATA__" type="application/json">` +
+        `{"props":{"pageProps":{"data":{"model_remains":[` +
+        `{"model_name":"general","current_interval_remaining_percent":10},` +
+        `{"model_name":"video","current_interval_total_count":0,"current_interval_usage_count":0,` +
+        `"current_interval_remaining_percent":100,"current_interval_status":3}]}}}}</script>`;
+      expect(minimaxWebPlanName(plusHtml)).assertEqual('Plus');
+      // 套餐名 / 登录页判定
+      expect(minimaxWebPlanName(html)).assertEqual('Token Plan Plus');
+      expect(minimaxLooksSignedOut('<html><body>Sign in to continue</body></html>')).assertTrue();
+      expect(minimaxLooksSignedOut('<html><body><script>login</script><div>Usage</div></body></html>')).assertFalse();
+      // 无 __NEXT_DATA__ 时回退页面文本的 x% used
+      const fallback = minimaxWebServices('<div>42% used</div>', now);
+      expect(fallback.length).assertEqual(1);
+      expect(fallback[0].percent).assertEqual(42);
+      expect(fallback[0].usage).assertEqual(42);
+      expect(fallback[0].limit).assertEqual(100);
+      // MiniMax 也允许只填网页会话
+      const mmSetting: ProviderSetting = {
+        enabled: true, credential: '', credential2: 'session=x', extraConfig: ''
+      };
+      expect(providerHasCredential('minimax', mmSetting)).assertTrue();
+    });
+
+    it('Cost_summary_sections_kept', 0, () => {
+      const details: ProviderDetailSection[] = [
+        { title: 'Usage summary', rows: [{ label: 'Spend', value: '$1.00' }] },
+        { title: 'API credits', rows: [{ label: 'Available', value: '$2.00' }] }
+      ];
+      const cost: ProviderCostSnapshot = {
+        remaining: 1, used: 1, currency: 'USD', displayText: '$1.00'
+      };
+      // costSummaryTitles 只用于源工程的「用量项选择器」；移动端费用摘要始终内联显示，
+      // MenuCardView 的 !costSummaryInlineEnabled 分支不适用，明细分组必须保留。
+      const all = visibleDetails('openai', details, true, true, cost);
+      expect(all.length).assertEqual(2);
+      expect(all[0].title).assertEqual('Usage summary');
+      // 「展示可选用量明细」关闭时仍按 hiddenTitlesWithoutOptionalUsage 生效
+      const miniDetails: ProviderDetailSection[] = [
+        { title: 'Billing history', rows: [{ label: 'Today', value: '1' }] },
+        { title: 'Quota services', rows: [{ label: 'General', value: '1 / 2' }] }
+      ];
+      const optionalOff = visibleDetails('minimax', miniDetails, false, false, null);
+      expect(optionalOff.length).assertEqual(1);
+      expect(optionalOff[0].title).assertEqual('Quota services');
     });
   });
 }

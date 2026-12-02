@@ -159,7 +159,7 @@ export struct RowProgressBar {
 /**
  * 首页紧凑卡片的 Nowdex 风格窗口块：
  * 大号百分比在左下（38%），右上为窗口名 + ⏱ 倒计时，下方点阵刻度尺；传 animKey 时做数值过渡。
- * 详情页继续使用 WindowBlock（标题行 + 进度条 + 倒计时）。
+ * 详情页窗口行见 DetailWindowRow（同一套 UsageBar 进度条）。
  */
 @Component
 export struct CompactWindowBlock {
@@ -221,7 +221,7 @@ export struct CompactWindowBlock {
 
 /**
  * 详情页 Nowdex 风格窗口行（对标官网展开卡片）：
- * 大号百分比 + 剩余读数在左，窗口名 + ⏱ 倒计时在右，下方全宽点阵刻度尺；
+ * 大号百分比 + 剩余读数在左，窗口名 + ⏱ 倒计时在右，下方全宽进度条（与首页同款 UsageBar，不再是点阵刻度）；
  * 传 animKey 时百分比做数值过渡（与首页卡片共用 percentMemory）。
  */
 @Component
@@ -276,7 +276,7 @@ export struct DetailWindowRow {
       .width('100%')
       .alignItems(VerticalAlign.Top)
 
-      SegmentScaleBar({ percent: this.shownPercent() })
+      UsageBar({ percent: this.shownPercent(), usageKnown: this.win.usageKnown })
         .width('100%')
     }
     .width('100%')

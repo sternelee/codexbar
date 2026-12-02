@@ -13,6 +13,7 @@ import {
   ProviderCostSnapshot,
   ProviderDetailRow,
   ProviderDetailSection,
+  providerHasCredential,
   ProviderState,
   RateWindow,
   primaryDisplayWindow,
@@ -185,7 +186,7 @@ struct ProviderDetail {
 
   /** 凭证缺失或已失效（401/403）时显示配置卡片 */
   needsCredentialCard(s: ProviderState): boolean {
-    if (s.setting.credential.length === 0) {
+    if (!providerHasCredential(s.descriptor.id, s.setting)) {
       return true;
     }
     return s.snapshot != null && !s.snapshot.ok &&
@@ -211,29 +212,30 @@ struct ProviderDetail {
 
   /** 配置卡片标题：区分未配置与已失效 */
   credCardTitle(s: ProviderState): string {
-    return s.setting.credential.length > 0 ? L('凭证无效或已过期', 'Credential invalid or expired') : L('尚未配置凭证', 'No credential yet');
+    return providerHasCredential(s.descriptor.id, s.setting) ? L('凭证无效或已过期', 'Credential invalid or expired') : L('尚未配置凭证', 'No credential yet');
   }
 
   /** 配置卡片图标 */
   credCardIcon(s: ProviderState): string {
-    return s.setting.credential.length > 0 ? '⚠️' : '🔑';
+    return providerHasCredential(s.descriptor.id, s.setting) ? '⚠️' : '🔑';
   }
 
   /** 配置卡片提示 */
   credCardHint(s: ProviderState): string {
-    return s.setting.credential.length > 0 ? L('重新填写凭证并保存后，将自动重新查询', 'Re-enter the credential and save to re-query') : s.descriptor.authHint;
+    return providerHasCredential(s.descriptor.id, s.setting) ? L('重新填写凭证并保存后，将自动重新查询', 'Re-enter the credential and save to re-query') : s.descriptor.authHint;
   }
 
   saveInlineCredential(): void {
-    const cred = this.credInput.trim();
-    if (cred.length === 0) {
-      Nav.toast(L('请输入凭证', 'Please enter a credential'));
-      return;
-    }
     // 用户未重填第二凭证 / 额外字段时保留现值（如 Codex 账号 ID、Azure 端点）
     const existing = AppStore.get().find(this.providerId);
     const prevCred2 = existing != null ? existing.setting.credential2.trim() : '';
+    const cred = this.credInput.trim();
     const cred2 = this.cred2Input.trim().length > 0 ? this.cred2Input.trim() : prevCred2;
+    const secondaryOnly = this.providerId === 'venice' || this.providerId === 'minimax';
+    if (cred.length === 0 && !(secondaryOnly && cred2.length > 0)) {
+      Nav.toast(L('请输入凭证', 'Please enter a credential'));
+      return;
+    }
     const prevExtra = existing != null ? existing.setting.extraConfig : '';
     const extra = this.credExtraJson.trim().length > 0 ? this.credExtraJson.trim() : prevExtra;
     AppStore.get().applySetting(this.providerId, {
@@ -691,7 +693,7 @@ struct ProviderDetail {
       }
 
       // 尚未刷新（已配置但没数据）
-      if (!s.loading && s.snapshot == null && s.setting.credential.length > 0) {
+      if (!s.loading && s.snapshot == null && providerHasCredential(s.descriptor.id, s.setting)) {
         Column({ space: Theme.gapSm }) {
           Text(L('暂无数据', 'No data yet'))
             .fontSize(Theme.fsName)
@@ -709,7 +711,7 @@ struct ProviderDetail {
       }
 
       // 全部用量窗口（Nowdex 展开卡风格：所有窗口一张卡，
-      // 每行大号百分比 + 剩余读数 + 点阵刻度尺 + ⏱ 倒计时）
+      // 每行大号百分比 + 剩余读数 + 进度条（与首页同款）+ ⏱ 倒计时）
       if (s.snapshot != null && s.snapshot.ok) {
         Column({ space: Theme.gapLg }) {
           ForEach(s.allWindows(), (w: NamedRateWindow) => {

@@ -10,7 +10,7 @@
  */
 
 import { Http } from '../net/Http';
-import { asArray, asObj, bool, Json, num, optNum, optStr, str } from '../net/Json';
+import { asArray, asObj, bool, Json, num, optNum, optStr, parseJson, str } from '../net/Json';
 import {
   AuthKind,
   makeWindow,
@@ -27,15 +27,8 @@ import {
 } from '../model/Models';
 import { UsageProvider } from './ProviderBase';
 import { Format } from '../common/Format';
-import { LT } from '../common/I18n';
-
-function isoToMs2(iso: string | null): number {
-  if (iso == null || iso.length === 0) {
-    return 0;
-  }
-  const parsed = Date.parse(iso);
-  return isNaN(parsed) ? 0 : parsed;
-}
+import { L, LT } from '../common/I18n';
+import { normalizeCookieHeader } from '../common/Cookie';
 
 function firstOf2(o: Record<string, Json>, keys: string[]): Json {
   for (let i = 0; i < keys.length; i++) {
@@ -67,6 +60,17 @@ function firstStr2(o: Record<string, Json>, keys: string[]): string | null {
     return v as string;
   }
   return null;
+}
+
+/** Poe 文本字段：去空白，空串回落 unknown（对照插件 bot_name / usage_type 处理） */
+function poeText(value: Json): string {
+  if (typeof value === 'string') {
+    const text = (value as string).trim();
+    if (text.length > 0) {
+      return text;
+    }
+  }
+  return 'unknown';
 }
 
 // ---------------------------------------------------------------------------
@@ -361,20 +365,501 @@ function mmTopBreakdowns(map: Map<string, MiniMaxBillingBucket>): MiniMaxBilling
   return out.length > 3 ? out.slice(0, 3) : out;
 }
 
+/** 网页版配额服务（对照 MiniMaxServiceUsage，仅保留窗口与展示需要的字段） */
+export class MiniMaxWebService {
+  serviceType: string = '';
+  windowType: string = '';
+  usage: number = 0;
+  limit: number = 0;
+  percent: number = 0;
+  unlimited: boolean = false;
+  resetsAt: number = 0;
+}
+
+const MINIMAX_CP_PATH = '/user-center/payment/coding-plan?cycle_type=3';
+
+function mmClampPercent(value: number): number {
+  if (!isFinite(value)) {
+    return 0;
+  }
+  return Math.max(0, Math.min(100, value));
+}
+
+function mmInt(value: Json | undefined): number | null {
+  if (value === undefined || value === null) {
+    return null;
+  }
+  if (typeof value === 'number') {
+    const n = value as number;
+    return isFinite(n) ? n : null;
+  }
+  if (typeof value === 'string') {
+    const text = (value as string).trim().replace(/,/g, '');
+    if (text.length === 0) {
+      return null;
+    }
+    const n = Number(text);
+    return isNaN(n) ? null : n;
+  }
+  return null;
+}
+
+/** 百分比字段：数字或 "42%" 字符串（对照 MiniMaxModelRemains.percentValue） */
+function mmPercent(value: Json | undefined): number | null {
+  if (value === undefined || value === null) {
+    return null;
+  }
+  let n: number | null = null;
+  if (typeof value === 'number') {
+    n = value as number;
+  } else if (typeof value === 'string') {
+    let text = (value as string).trim();
+    if (text.endsWith('%')) {
+      text = text.substring(0, text.length - 1).trim();
+    }
+    if (text.length === 0) {
+      return null;
+    }
+    const parsed = Number(text);
+    n = isNaN(parsed) ? null : parsed;
+  }
+  if (n == null || !isFinite(n)) {
+    return null;
+  }
+  return n;
+}
+
+/** epoch 秒 / 毫秒 → 毫秒 */
+function mmEpochMs(value: Json | undefined): number {
+  const n = mmInt(value);
+  if (n == null || n <= 0) {
+    return 0;
+  }
+  return n > 1000000000000 ? n : (n > 1000000000 ? n * 1000 : 0);
+}
+
+function mmFirstString(o: Record<string, Json> | null, keys: string[]): string {
+  if (o == null) {
+    return '';
+  }
+  for (let i = 0; i < keys.length; i++) {
+    const v = o[keys[i]];
+    if (typeof v === 'string' && (v as string).trim().length > 0) {
+      return (v as string).trim();
+    }
+  }
+  return '';
+}
+
+function mmModelServiceType(modelName: string): string {
+  const lower = modelName.trim().toLowerCase();
+  if (lower === 'general' || lower === 'video') {
+    return lower;
+  }
+  if (lower.indexOf('minimax-m') >= 0 || lower.startsWith('m2.')) {
+    return 'Text Generation';
+  }
+  if (lower.indexOf('speech') >= 0) {
+    return 'Text to Speech';
+  }
+  if (lower.indexOf('hailuo') >= 0 && lower.indexOf('fast') >= 0) {
+    return 'Image to Video';
+  }
+  if (lower.indexOf('hailuo') >= 0) {
+    return 'Text to Video';
+  }
+  if (lower.startsWith('image-')) {
+    return 'Image Generation';
+  }
+  if (lower.indexOf('music') >= 0) {
+    return 'Music Generation';
+  }
+  return modelName.trim();
+}
+
+function mmIsTextModel(modelName: string): boolean {
+  const lower = modelName.toLowerCase();
+  return lower === 'general' || lower.indexOf('minimax-m') >= 0 || lower.startsWith('m2.');
+}
+
+function mmIsPrimaryTextLane(serviceType: string): boolean {
+  const lower = serviceType.trim().toLowerCase();
+  return lower === 'general' || lower === 'text generation';
+}
+
+function mmWindowType(startMs: number, endMs: number, weekly: boolean): string {
+  if (weekly) {
+    return 'Weekly';
+  }
+  if (startMs <= 0 || endMs <= startMs) {
+    return 'Unknown';
+  }
+  const hours = (endMs - startMs) / 3600000;
+  if (hours >= 23 && hours <= 25) {
+    return 'Today';
+  }
+  if (hours >= 4 && hours <= 6) {
+    return '5 hours';
+  }
+  if (hours >= 1 && hours < 23) {
+    return `${Math.floor(hours)} hours`;
+  }
+  return 'Custom';
+}
+
+function mmWebResetMs(endMs: number, remains: number | null, nowMs: number): number {
+  if (endMs > nowMs) {
+    return endMs;
+  }
+  if (remains != null && remains > 0) {
+    // remains 可能是秒；大于 1,000,000 时按毫秒处理（对照源工程 / 1000）
+    const seconds = remains > 1000000 ? remains / 1000 : remains;
+    return nowMs + seconds * 1000;
+  }
+  return 0;
+}
+
+/** 从 __NEXT_DATA__ 里递归找带 model_remains / modelRemains 的对象 */
+function mmFindRemainsPayload(value: Json): Record<string, Json> | null {
+  const arr = asArray(value);
+  if (arr != null) {
+    for (let i = 0; i < arr.length; i++) {
+      const found = mmFindRemainsPayload(arr[i]);
+      if (found != null) {
+        return found;
+      }
+    }
+    return null;
+  }
+  const o = asObj(value);
+  if (o == null) {
+    return null;
+  }
+  if (o['model_remains'] != null || o['modelRemains'] != null) {
+    return o;
+  }
+  const keys = Object.keys(o);
+  for (let i = 0; i < keys.length; i++) {
+    const found = mmFindRemainsPayload(o[keys[i]]);
+    if (found != null) {
+      return found;
+    }
+  }
+  return null;
+}
+
+function mmExtractNextData(html: string): Json {
+  const marker = 'id="__NEXT_DATA__"';
+  const idPos = html.indexOf(marker);
+  if (idPos < 0) {
+    return null;
+  }
+  const openEnd = html.indexOf('>', idPos);
+  const close = html.indexOf('</script>', openEnd + 1);
+  if (openEnd < 0 || close < 0) {
+    return null;
+  }
+  return parseJson(html.substring(openEnd + 1, close));
+}
+
+function mmAddWebService(out: MiniMaxWebService[], item: Record<string, Json>, modelName: string,
+  weekly: boolean, nowMs: number): void {
+  const week = weekly ? 'current_weekly' : 'current_interval';
+  const camel = weekly ? 'currentWeekly' : 'currentInterval';
+  const total = mmInt(item[`${week}_total_count`] ?? item[`${camel}TotalCount`]);
+  const remaining = mmInt(item[`${week}_usage_count`] ?? item[`${camel}UsageCount`]);
+  const usedPercentRaw = mmPercent(item[`${week}_used_percent`] ?? item[`${camel}UsedPercent`]);
+  const totalPercent = mmPercent(item[`${week}_total_percent`] ?? item[`${camel}TotalPercent`]);
+  let remainingPercent = mmPercent(item[`${week}_remaining_percent`] ?? item[`${camel}RemainingPercent`]);
+  if (remainingPercent == null && usedPercentRaw != null && usedPercentRaw >= 0) {
+    // 对照 MiniMaxModelRemains.remainingPercent：total_percent 缺省 / 0 按 100 处理
+    const rawLimit = totalPercent ?? 100;
+    if (rawLimit >= 0) {
+      const limitPercent = rawLimit === 0 ? 100 : rawLimit;
+      remainingPercent = mmClampPercent(100 - (usedPercentRaw / limitPercent) * 100);
+    }
+  }
+  const boostRaw = mmInt(item[`${week}_boost_permill`] ??
+    item[`${week}_boost_permille`] ??
+    item[`${camel}BoostPermill`] ??
+    item[`${camel}BoostPermille`]) ??
+    (totalPercent != null && totalPercent > 0 ? Math.round(totalPercent * 10) : null);
+  const status = mmInt(item[`${week}_status`] ?? item[`${camel}Status`]);
+  const serviceType = mmModelServiceType(modelName);
+  const textModel = mmIsTextModel(modelName);
+  const isWebPercentSchema = usedPercentRaw != null;
+  // 对照 isUnlimitedQuotaWindow：percent schema 下 status 3 的文本 / general 泳道直接无上限；
+  // 周泳道还接受 remaining_percent >= 100 的 legacy schema。
+  const unlimited = status === 3 && textModel &&
+    (isWebPercentSchema || (weekly && remainingPercent != null && remainingPercent >= 100));
+  if (!unlimited && status === 3 && (total ?? 0) === 0 && (remaining ?? 0) === 0 &&
+    remainingPercent != null && remainingPercent >= 100) {
+    return;
+  }
+  let percent = 0;
+  let usage = 0;
+  let limit = 0;
+  if (!unlimited) {
+    if (remainingPercent != null) {
+      percent = mmClampPercent(100 - remainingPercent);
+      limit = boostRaw != null && boostRaw > 0 ? Math.max(1, Math.round(boostRaw / 10)) : 100;
+      usage = Math.round((percent * limit) / 100);
+    } else if (total != null && total > 0 && remaining != null) {
+      usage = Math.max(0, total - remaining);
+      limit = total;
+      percent = mmClampPercent((usage / limit) * 100);
+    } else {
+      return;
+    }
+  }
+  const startValue = item[weekly ? 'weekly_start_time' : 'start_time'] ??
+    item[weekly ? 'weeklyStartTime' : 'startTime'];
+  const hasStart = startValue != null &&
+    !(typeof startValue === 'string' && (startValue as string).trim().length === 0);
+  const startMs = mmEpochMs(startValue);
+  const endMs = mmEpochMs(item[weekly ? 'weekly_end_time' : 'end_time'] ??
+    item[weekly ? 'weeklyEndTime' : 'endTime']);
+  const remains = mmInt(item[weekly ? 'weekly_remains_time' : 'remains_time'] ??
+    item[weekly ? 'weeklyRemainsTime' : 'remainsTime']);
+  const service = new MiniMaxWebService();
+  service.serviceType = serviceType;
+  let windowType = mmWindowType(startMs, endMs, weekly);
+  if (!weekly && windowType === 'Unknown' && usedPercentRaw != null && !hasStart) {
+    // 对照源工程：网页百分比 schema 且没有 start_time 时，interval 窗口按 5 小时展示
+    windowType = '5 hours';
+  }
+  service.windowType = windowType;
+  service.usage = usage;
+  service.limit = limit;
+  service.percent = percent;
+  service.unlimited = unlimited;
+  service.resetsAt = unlimited ? 0 : mmWebResetMs(endMs, remains, nowMs);
+  out.push(service);
+}
+
+/**
+ * 平台网页版配额（对照 MiniMaxUsageParser.parseNextData / parseCodingPlanRemains）：
+ * - 优先解析 __NEXT_DATA__ 里的 model_remains（general / 视频 / 语音 / 图像等）；
+ * - text-generation 模型额外产出 Weekly 服务；
+ * - 没有 __NEXT_DATA__ 时退回页面文本里的 "x% used"。
+ */
+export function minimaxWebServices(html: string, nowMs: number): MiniMaxWebService[] {
+  const payload = mmFindRemainsPayload(mmExtractNextData(html));
+  const out = mmServicesFromPayload(payload, nowMs);
+  if (out.length === 0) {
+    const text = html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' ');
+    let percent: number | null = null;
+    const m1 = /(\d{1,3}(?:\.\d+)?)\s*%\s*used/i.exec(text);
+    const m2 = /used\s*(\d{1,3}(?:\.\d+)?)\s*%/i.exec(text);
+    if (m1 != null && m1.length > 1) {
+      percent = Number(m1[1]);
+    } else if (m2 != null && m2.length > 1) {
+      percent = Number(m2[1]);
+    }
+    if (percent != null && isFinite(percent) && percent >= 0 && percent <= 100) {
+      const fallback = new MiniMaxWebService();
+      fallback.serviceType = 'General';
+      fallback.windowType = 'Current';
+      fallback.usage = Math.round(percent);
+      fallback.limit = 100;
+      fallback.percent = percent;
+      out.push(fallback);
+    }
+  }
+  mmSortWebServices(out);
+  return out;
+}
+
+/** JSON 响应（content-type: application/json）里的 model_remains */
+export function minimaxWebServicesFromJson(value: Json, nowMs: number): MiniMaxWebService[] {
+  const payload = mmFindRemainsPayload(value);
+  const out = mmServicesFromPayload(payload != null ? payload : asObj(value), nowMs);
+  mmSortWebServices(out);
+  return out;
+}
+
+function mmServicesFromPayload(payload: Record<string, Json> | null, nowMs: number): MiniMaxWebService[] {
+  const out: MiniMaxWebService[] = [];
+  if (payload == null) {
+    return out;
+  }
+  const remains = asArray(payload['model_remains'] ?? payload['modelRemains']);
+  if (remains == null) {
+    return out;
+  }
+  for (let i = 0; i < remains.length; i++) {
+    const item = asObj(remains[i]);
+    if (item == null) {
+      continue;
+    }
+    const modelName = mmFirstString(item, ['model_name', 'modelName']);
+    if (modelName.length === 0) {
+      continue;
+    }
+    mmAddWebService(out, item, modelName, false, nowMs);
+    if (mmIsTextModel(modelName)) {
+      mmAddWebService(out, item, modelName, true, nowMs);
+    }
+  }
+  return out;
+}
+
+function mmSortWebServices(out: MiniMaxWebService[]): void {
+  out.sort((a: MiniMaxWebService, b: MiniMaxWebService): number => {
+    const ap = mmIsPrimaryTextLane(a.serviceType) ? 0 : 1;
+    const bp = mmIsPrimaryTextLane(b.serviceType) ? 0 : 1;
+    if (ap !== bp) {
+      return ap - bp;
+    }
+    const aw = a.windowType.toLowerCase() === 'weekly' ? 1 : 0;
+    const bw = b.windowType.toLowerCase() === 'weekly' ? 1 : 0;
+    return aw - bw;
+  });
+}
+
+/** MiniMax 平台积分余额（points_balance 等；网页版快照的 providerCost） */
+function mmPointsBalance(payload: Record<string, Json> | null): number | null {
+  if (payload == null) {
+    return null;
+  }
+  const value = firstNum2(payload, ['points_balance', 'point_balance', 'credits_balance', 'credit_balance', 'balance']);
+  return value != null && value >= 0 ? value : null;
+}
+
+function mmPointsCost(points: number): ProviderCostSnapshot {
+  return {
+    remaining: points,
+    used: points,
+    currency: 'Points',
+    displayText: `${Format.creditsNumber(points)} Points`,
+    period: 'MiniMax points balance',
+  };
+}
+
+export function minimaxWebPointsBalance(html: string): number | null {
+  return mmPointsBalance(mmFindRemainsPayload(mmExtractNextData(html)));
+}
+
+export function minimaxWebPointsBalanceFromJson(value: Json): number | null {
+  const payload = mmFindRemainsPayload(value);
+  return mmPointsBalance(payload != null ? payload : asObj(value));
+}
+
+/** 网页版套餐名（__NEXT_DATA__ 的 current_subscribe_title / plan_name / combo 标题，其次页面 JSON） */
+/** 无套餐标题时的推断（对照 inferredTokenPlanName）：有文本主泳道 + 空视频占位 → Plus */
+function mmInferredPlanName(payload: Record<string, Json>): string {
+  const remains = asArray(payload['model_remains'] ?? payload['modelRemains']);
+  if (remains == null) {
+    return '';
+  }
+  let hasText = false;
+  let hasUnavailableVideo = false;
+  for (let i = 0; i < remains.length; i++) {
+    const item = asObj(remains[i]);
+    if (item == null) {
+      continue;
+    }
+    const model = mmFirstString(item, ['model_name', 'modelName']).toLowerCase();
+    if (mmIsTextModel(model)) {
+      hasText = true;
+    }
+    if (model === 'video') {
+      const status = mmInt(item['current_interval_status'] ?? item['currentIntervalStatus']);
+      const total = mmInt(item['current_interval_total_count'] ?? item['currentIntervalTotalCount']);
+      const remaining = mmInt(item['current_interval_usage_count'] ?? item['currentIntervalUsageCount']);
+      const remainingPercent = mmPercent(item['current_interval_remaining_percent'] ??
+        item['currentIntervalRemainingPercent']);
+      if (status === 3 && (total ?? 0) === 0 && (remaining ?? 0) === 0 &&
+        remainingPercent != null && remainingPercent >= 100) {
+        hasUnavailableVideo = true;
+      }
+    }
+  }
+  return hasText && hasUnavailableVideo ? 'Plus' : '';
+}
+
+function mmPlanNameFromPayload(payload: Record<string, Json> | null): string {
+  if (payload == null) {
+    return '';
+  }
+  const direct = mmFirstString(payload, ['current_subscribe_title', 'plan_name', 'combo_title',
+    'current_plan_title', 'currentSubscribeTitle', 'planName', 'comboTitle', 'currentPlanTitle']);
+  if (direct.length > 0) {
+    return direct;
+  }
+  const combo = asObj(payload['current_combo_card'] ?? payload['currentComboCard']);
+  const comboTitle = mmFirstString(combo, ['title']);
+  if (comboTitle.length > 0) {
+    return comboTitle;
+  }
+  return mmInferredPlanName(payload);
+}
+
+/** JSON 响应里的套餐名 */
+export function minimaxWebPlanNameFromJson(value: Json): string {
+  const payload = mmFindRemainsPayload(value);
+  return mmPlanNameFromPayload(payload != null ? payload : asObj(value));
+}
+
+export function minimaxWebPlanName(html: string): string {
+  const fromPayload = mmPlanNameFromPayload(mmFindRemainsPayload(mmExtractNextData(html)));
+  if (fromPayload.length > 0) {
+    return fromPayload;
+  }
+  const patterns: RegExp[] = [
+    /"current_subscribe_title"\s*:\s*"([^"]+)"/i,
+    /"plan_name"\s*:\s*"([^"]+)"/i,
+    /"planName"\s*:\s*"([^"]+)"/i,
+    /"combo_title"\s*:\s*"([^"]+)"/i,
+    /"comboTitle"\s*:\s*"([^"]+)"/i,
+    /"current_plan_title"\s*:\s*"([^"]+)"/i,
+    /"currentPlanTitle"\s*:\s*"([^"]+)"/i,
+    /"plan"\s*:\s*"([^"]+)"/i,
+    /"packageName"\s*:\s*"([^"]+)"/i
+  ];
+  for (let i = 0; i < patterns.length; i++) {
+    const m = patterns[i].exec(html);
+    if (m != null && m.length > 1 && m[1].trim().length > 0) {
+      return m[1].trim();
+    }
+  }
+  return '';
+}
+
+/** 登录页判定（去掉 script / style / 注释 / 标签后只认可见文本） */
+export function minimaxLooksSignedOut(html: string): boolean {
+  const text = html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+  return text.indexOf('sign in') >= 0 || text.indexOf('log in') >= 0 ||
+    text.indexOf('登录') >= 0 || text.indexOf('登入') >= 0;
+}
+
 class MiniMaxProvider implements UsageProvider {
   descriptor: ProviderDescriptor = {
     id: 'minimax',
     title: 'MiniMax',
     authKind: AuthKind.API_KEY,
     accentColor: '#F5222D',
-    authHint: LT('粘贴 MiniMax API Token（平台账户 API 密钥）；可选第二栏填平台会话 Cookie 以查看 Billing history'),
+    authHint: LT('粘贴 MiniMax API Token（平台账户 API 密钥）；也可只填第二栏平台会话 Cookie（网页版配额 + Billing history）'),
     authUrl: 'https://platform.minimaxi.com',
   };
 
   async fetch(setting: ProviderSetting): Promise<UsageSnapshot> {
     const token = setting.credential.trim();
+    const webCookie = normalizeCookieHeader(setting.credential2);
     if (token.length === 0) {
-      return UsageSnapshot.failure(LT('未配置 API Token'));
+      if (webCookie.length === 0) {
+        return UsageSnapshot.failure(LT('未配置 API Token 或网页会话'));
+      }
+      return this.fetchWeb(webCookie);
     }
     const headers: Record<string, string> = {
       'authorization': `Bearer ${token}`,
@@ -406,24 +891,41 @@ class MiniMaxProvider implements UsageProvider {
       return UsageSnapshot.failure(lastError.length > 0 ? lastError : LT('未获取到用量数据'));
     }
 
-    const intervalRemaining = firstNum2(root, ['current_interval_remaining_percent']);
-    const intervalTotal = firstNum2(root, ['current_interval_total_count']);
-    let intervalUsed = 0;
+    const intervalRemaining = mmPercent(root['current_interval_remaining_percent'] ??
+      root['currentIntervalRemainingPercent']);
+    const intervalTotal = mmInt(root['current_interval_total_count'] ?? root['currentIntervalTotalCount']);
+    const intervalRemainingCount = mmInt(root['current_interval_usage_count'] ??
+      root['currentIntervalUsageCount']);
+    let intervalUsed: number | null = null;
     if (intervalRemaining != null) {
       intervalUsed = 100 - intervalRemaining;
+    } else if (intervalTotal != null && intervalTotal > 0 && intervalRemainingCount != null) {
+      intervalUsed = Math.max(0, intervalTotal - intervalRemainingCount) / intervalTotal * 100;
     }
-    const weeklyRemaining = firstNum2(root, ['current_weekly_remaining_percent']);
-    const weeklyTotal = firstNum2(root, ['current_weekly_total_count']);
-    let weeklyUsed = 0;
+    const weeklyRemaining = mmPercent(root['current_weekly_remaining_percent'] ??
+      root['currentWeeklyRemainingPercent']);
+    const weeklyTotal = mmInt(root['current_weekly_total_count'] ?? root['currentWeeklyTotalCount']);
+    const weeklyRemainingCount = mmInt(root['current_weekly_usage_count'] ??
+      root['currentWeeklyUsageCount']);
+    let weeklyUsed: number | null = null;
     if (weeklyRemaining != null) {
       weeklyUsed = 100 - weeklyRemaining;
+    } else if (weeklyTotal != null && weeklyTotal > 0 && weeklyRemainingCount != null) {
+      weeklyUsed = Math.max(0, weeklyTotal - weeklyRemainingCount) / weeklyTotal * 100;
     }
 
-    const primary = intervalRemaining != null
-      ? makeWindow(Math.max(0, Math.min(100, intervalUsed)), isoToMs2(firstStr2(root, ['remains_time'])), true)
+    const now = Date.now();
+    const intervalReset = mmWebResetMs(
+      mmEpochMs(root['end_time'] ?? root['endTime']),
+      mmInt(root['remains_time'] ?? root['remainsTime']), now);
+    const weeklyReset = mmWebResetMs(
+      mmEpochMs(root['weekly_end_time'] ?? root['weeklyEndTime']),
+      mmInt(root['weekly_remains_time'] ?? root['weeklyRemainsTime']), now);
+    const primary = intervalUsed != null
+      ? makeWindow(Math.max(0, Math.min(100, intervalUsed)), intervalReset, true)
       : null;
-    const secondary = weeklyRemaining != null
-      ? makeWindow(Math.max(0, Math.min(100, weeklyUsed)), isoToMs2(firstStr2(root, ['weekly_end_time'])), true)
+    const secondary = weeklyUsed != null
+      ? makeWindow(Math.max(0, Math.min(100, weeklyUsed)), weeklyReset, true)
       : null;
 
     const rows: ProviderDetailRow[] = [];
@@ -434,15 +936,18 @@ class MiniMaxProvider implements UsageProvider {
       rows.push({ label: LT('每周总量'), value: `${weeklyTotal}` });
     }
     const snap = UsageSnapshot.success(primary, secondary, null);
+    const points = mmPointsBalance(root);
+    if (points != null) {
+      snap.providerCost = mmPointsCost(points);
+    }
     const sections: ProviderDetailSection[] = [];
     if (rows.length > 0) {
       sections.push({ title: LT('配额'), rows: rows });
     }
 
     // Billing history（对照 Swift fetchBillingSummary）：需要网页会话 Cookie，尽力而为
-    const cookie = setting.credential2.trim();
-    if (cookie.length > 0) {
-      const summary = await MiniMaxProvider.fetchBillingSummary(cookie);
+    if (webCookie.length > 0) {
+      const summary = await MiniMaxProvider.fetchBillingSummary(webCookie);
       if (summary != null) {
         // Billing history 附「Daily tokens」柱状图（对照源工程 billing.daily → chart）
         const points: ProviderChartPoint[] = [];
@@ -463,6 +968,125 @@ class MiniMaxProvider implements UsageProvider {
       snap.details = sections;
     }
     return snap;
+  }
+
+  /**
+   * 平台网页版配额（Cookie-only 路径）：
+   * GET platform.minimaxi.com|minimax.io/user-center/payment/coding-plan?cycle_type=3
+   * 解析 __NEXT_DATA__ 的 model_remains；同时尽力附带 Billing history。
+   */
+  private async fetchWeb(cookie: string): Promise<UsageSnapshot> {
+    const hosts = ['https://platform.minimaxi.com', 'https://platform.minimax.io'];
+    const headers: Record<string, string> = {
+      'cookie': cookie,
+      'accept': 'text/html,application/xhtml+xml,application/json;q=0.9,application/xml;q=0.8,*/*;q=0.7',
+      'accept-language': 'en-US,en;q=0.9',
+      'user-agent': MINIMAX_WEB_UA,
+    };
+    let lastError = '';
+    let signedOut = false;
+    for (let h = 0; h < hosts.length; h++) {
+      const resp = await Http.get(`${hosts[h]}${MINIMAX_CP_PATH}`, headers);
+      if (!resp.ok) {
+        lastError = resp.errorText();
+        continue;
+      }
+      if (minimaxLooksSignedOut(resp.body)) {
+        signedOut = true;
+        lastError = L('凭证无效或已过期', 'Invalid credential or expired');
+        continue;
+      }
+      const now = Date.now();
+      const contentType = (resp.headers['content-type'] ?? '').toLowerCase();
+      let services: MiniMaxWebService[] = [];
+      let planName = '';
+      let points: number | null = null;
+      if (contentType.indexOf('application/json') >= 0) {
+        const json = resp.json();
+        services = minimaxWebServicesFromJson(json, now);
+        planName = minimaxWebPlanNameFromJson(json);
+        points = minimaxWebPointsBalanceFromJson(json);
+      } else {
+        services = minimaxWebServices(resp.body, now);
+        planName = minimaxWebPlanName(resp.body);
+        points = minimaxWebPointsBalance(resp.body);
+      }
+      if (services.length === 0 && planName.length === 0 && points == null) {
+        lastError = LT('未获取到用量数据');
+        continue;
+      }
+      const snap = UsageSnapshot.success(null, null, null);
+      if (points != null) {
+        snap.providerCost = mmPointsCost(points);
+      }
+      if (services.length > 0) {
+        const primary = services[0];
+        snap.primary = makeWindow(primary.percent, primary.resetsAt, true);
+        if (services.length > 1) {
+          snap.secondary = makeWindow(services[1].percent, services[1].resetsAt, true);
+        }
+        if (services.length > 2) {
+          snap.tertiary = makeWindow(services[2].percent, services[2].resetsAt, true);
+        }
+        for (let i = 3; i < services.length; i++) {
+          snap.extraRateWindows.push({
+            id: `minimax-web-${i}`,
+            title: `${services[i].serviceType} · ${services[i].windowType}`,
+            window: makeWindow(services[i].percent, services[i].resetsAt, true),
+          });
+        }
+      }
+      if (planName.length > 0) {
+        snap.identity = { accountEmail: '', accountOrganization: '', loginMethod: planName };
+      }
+      const sections: ProviderDetailSection[] = [];
+      if (services.length > 0) {
+        const nameCounts: Map<string, number> = new Map<string, number>();
+        for (let i = 0; i < services.length; i++) {
+          nameCounts.set(services[i].serviceType, (nameCounts.get(services[i].serviceType) ?? 0) + 1);
+        }
+        const rows: ProviderDetailRow[] = [];
+        for (let i = 0; i < services.length; i++) {
+          const service = services[i];
+          const label = (nameCounts.get(service.serviceType) ?? 0) > 1
+            ? `${service.serviceType} · ${service.windowType}`
+            : service.serviceType;
+          let secondary = service.unlimited ? 'Unlimited' : `${Format.percent(service.percent)} used`;
+          if (!service.unlimited && service.resetsAt > 0) {
+            secondary += ` · ${Format.resetIn(service.resetsAt - now)}`;
+          } else if (!service.unlimited && service.windowType !== 'Unknown') {
+            secondary += ` · ${service.windowType}`;
+          }
+          rows.push({
+            label: label,
+            value: service.unlimited ? 'Unlimited' : `${service.usage} / ${service.limit}`,
+            secondary: secondary,
+          });
+        }
+        sections.push({ title: 'Quota services', rows: rows });
+      }
+      const summary = await MiniMaxProvider.fetchBillingSummary(cookie);
+      if (summary != null) {
+        const points: ProviderChartPoint[] = [];
+        for (let i = 0; i < summary.daily.length; i++) {
+          points.push({ label: summary.daily[i].name, value: summary.daily[i].tokens });
+        }
+        const billingSection: ProviderDetailSection = {
+          title: 'Billing history',
+          rows: MiniMaxProvider.billingRows(summary),
+        };
+        if (points.length > 0) {
+          billingSection.chart = makeChart('Daily tokens', 'tokens', points);
+        }
+        sections.push(billingSection);
+      }
+      snap.details = sections;
+      return snap;
+    }
+    if (signedOut) {
+      return UsageSnapshot.failure(L('凭证无效或已过期', 'Invalid credential or expired'));
+    }
+    return UsageSnapshot.failure(lastError.length > 0 ? lastError : LT('未获取到用量数据'));
   }
 
   /**
@@ -820,7 +1444,7 @@ class PoeProvider implements UsageProvider {
       loginMethod: `Balance: ${compact(balance)} points`,
     };
 
-    // Points 分组（对照插件：余额 + 近 7/30 天汇总 + Top model + 使用构成 + 最近记录）
+    // Points 分组（对照插件：余额 + 近 7/30 天汇总 + Top model + 使用构成 + 最近记录 + 每日点数图）
     const rows: ProviderDetailRow[] = [];
     rows.push({ label: 'Current balance', value: `${compact(balance)} points` });
     const entries = await this.pointsHistory(headers);
@@ -828,15 +1452,15 @@ class PoeProvider implements UsageProvider {
       const nowMs = Date.now();
       const inWindow = (days: number): PoeEntry[] => entries.filter(
         (e: PoeEntry) => e.dateMs >= nowMs - days * 86400000);
-      const today = this.summarize(entries.filter((e: PoeEntry) => {
+      const today = poeSummarize(entries.filter((e: PoeEntry) => {
         const d = new Date(e.dateMs);
         const n = new Date(nowMs);
         return d.getUTCFullYear() === n.getUTCFullYear() && d.getUTCMonth() === n.getUTCMonth() &&
           d.getUTCDate() === n.getUTCDate();
       }));
-      rows.push(this.summaryRow('Today', today));
-      rows.push(this.summaryRow('Last 7 days', this.summarize(inWindow(7))));
-      rows.push(this.summaryRow('Last 30 days', this.summarize(entries)));
+      rows.push(poeSummaryRow('Today', today));
+      rows.push(poeSummaryRow('Last 7 days', poeSummarize(inWindow(7))));
+      rows.push(poeSummaryRow('Last 30 days', poeSummarize(entries)));
       const models: Map<string, number> = new Map<string, number>();
       const types: Map<string, number> = new Map<string, number>();
       for (let i = 0; i < entries.length; i++) {
@@ -871,8 +1495,17 @@ class PoeProvider implements UsageProvider {
         }
         rows.push({ label: 'Usage mix', value: mix.join(' · ') });
       }
+      const recent = poeRecentRows(entries);
+      for (let i = 0; i < recent.length; i++) {
+        rows.push(recent[i]);
+      }
     }
-    snap.details = [{ title: 'Points', rows: rows }];
+    const section: ProviderDetailSection = { title: 'Points', rows: rows };
+    const daily = poeDailyPoints(entries);
+    if (daily.length > 0) {
+      section.chart = makeChart('Daily points', 'points', daily);
+    }
+    snap.details = [section];
     return snap;
   }
 
@@ -897,8 +1530,6 @@ class PoeProvider implements UsageProvider {
       if (list == null || list.length === 0) {
         break;
       }
-      let lastMs = 0;
-      let lastQueryId = '';
       for (let i = 0; i < list.length; i++) {
         const row = asObj(list[i]);
         if (row == null) {
@@ -906,20 +1537,27 @@ class PoeProvider implements UsageProvider {
         }
         const ts = firstOf2(row, ['creation_time', 'timestamp', 'created_at']);
         const dateMs = PoeProvider.entryMs(ts);
-        if (dateMs > 0) {
-          lastMs = dateMs;
-        }
         if (dateMs === 0 || dateMs < cutoff) {
           continue;
         }
         const points = Math.max(0, firstNum2(row, ['cost_points', 'points', 'point_cost']) ?? 0);
-        const model = firstStr2(row, ['bot_name']) ?? 'unknown';
-        const usageType = firstStr2(row, ['usage_type']) ?? 'unknown';
-        out.push({ dateMs: dateMs, points: points, model: model, usageType: usageType });
-        lastQueryId = firstStr2(row, ['query_id']) ?? '';
+        const cost = firstNum2(row, ['cost_usd', 'usd']);
+        const model = poeText(row['bot_name']);
+        const usageType = poeText(row['usage_type']);
+        const entry: PoeEntry = { dateMs: dateMs, points: points, model: model, usageType: usageType };
+        if (cost != null) {
+          entry.cost = cost;
+        }
+        out.push(entry);
       }
-      const next = firstStr2(root, ['next_cursor']);
-      if (next != null && next.length > 0) {
+      // 兜底游标 / 截止判断都只看本页最后一行（对照插件 rows[rows.length - 1]）
+      const lastRow = asObj(list[list.length - 1]);
+      const lastQueryId = lastRow != null ? (firstStr2(lastRow, ['query_id']) ?? '').trim() : '';
+      const lastMs = lastRow != null
+        ? PoeProvider.entryMs(firstOf2(lastRow, ['creation_time', 'timestamp', 'created_at']))
+        : 0;
+      const next = (firstStr2(root, ['next_cursor']) ?? '').trim();
+      if (next.length > 0) {
         cursor = next;
       } else if (root['has_more'] === true && lastQueryId.length > 0) {
         cursor = lastQueryId;
@@ -945,37 +1583,92 @@ class PoeProvider implements UsageProvider {
     }
     return 0;
   }
-
-  private summarize(entries: PoeEntry[]): PoeSummary {
-    const s = new PoeSummary();
-    s.requests = entries.length;
-    for (let i = 0; i < entries.length; i++) {
-      s.points += entries[i].points;
-    }
-    return s;
-  }
-
-  private summaryRow(label: string, summary: PoeSummary): ProviderDetailRow {
-    return {
-      label: label,
-      value: `${(summary.points >= 1000 ? `${Math.round(summary.points)}` : `${Math.round(summary.points * 10) / 10}`)} points`,
-      secondary: `${summary.requests} requests`,
-    };
-  }
 }
 
-/** Poe 积分明细条目 */
-interface PoeEntry {
+/** Poe 积分明细条目（cost 可空：接口不一定返回美元花费） */
+export interface PoeEntry {
   dateMs: number;
   points: number;
   model: string;
   usageType: string;
+  cost?: number;
 }
 
 /** Poe 汇总 */
-class PoeSummary {
+export class PoeSummary {
   points: number = 0;
   requests: number = 0;
+  cost: number = 0;
+  hasCost: boolean = false;
+}
+
+/** 紧凑数字（对照插件 compact：≥1000 取整，否则最多 1 位小数） */
+function poeCompact(value: number): string {
+  return value >= 1000 ? `${Math.round(value)}` : `${Math.round(value * 10) / 10}`;
+}
+
+/** UTC "MM-dd HH:mm"（对照插件 timeString） */
+function poeUtcTime(ms: number): string {
+  const iso = new Date(ms).toISOString();
+  return `${iso.substring(5, 7)}-${iso.substring(8, 10)} ${iso.substring(11, 13)}:${iso.substring(14, 16)}`;
+}
+
+export function poeSummarize(entries: PoeEntry[]): PoeSummary {
+  const s = new PoeSummary();
+  s.requests = entries.length;
+  for (let i = 0; i < entries.length; i++) {
+    s.points += entries[i].points;
+    const cost = entries[i].cost;
+    if (cost != null) {
+      s.cost += Math.max(0, cost);
+      s.hasCost = true;
+    }
+  }
+  return s;
+}
+
+export function poeSummaryRow(label: string, summary: PoeSummary): ProviderDetailRow {
+  let secondary = `${summary.requests} requests`;
+  if (summary.hasCost) {
+    secondary += ` · $${summary.cost.toFixed(2)}`;
+  }
+  return {
+    label: label,
+    value: `${poeCompact(summary.points)} points`,
+    secondary: secondary,
+  };
+}
+
+/** 最近 3 条记录（第一条以 "Recent activity" 起头，对照插件） */
+export function poeRecentRows(entries: PoeEntry[]): ProviderDetailRow[] {
+  const sorted = entries.slice();
+  sorted.sort((a: PoeEntry, b: PoeEntry): number => b.dateMs - a.dateMs);
+  const limit = sorted.length > 3 ? 3 : sorted.length;
+  const rows: ProviderDetailRow[] = [];
+  for (let i = 0; i < limit; i++) {
+    const time = poeUtcTime(sorted[i].dateMs);
+    rows.push({
+      label: i === 0 ? 'Recent activity' : time,
+      value: i === 0 ? `${time} · ${sorted[i].model}` : sorted[i].model,
+      secondary: `${poeCompact(sorted[i].points)} points`,
+    });
+  }
+  return rows;
+}
+
+/** 每日点数（UTC 日聚合，升序；供 Daily points 柱状图） */
+export function poeDailyPoints(entries: PoeEntry[]): ProviderChartPoint[] {
+  const daily: Map<string, number> = new Map<string, number>();
+  for (let i = 0; i < entries.length; i++) {
+    const day = new Date(entries[i].dateMs).toISOString().substring(0, 10);
+    daily.set(day, (daily.get(day) ?? 0) + entries[i].points);
+  }
+  const days = Array.from(daily.keys()).sort();
+  const points: ProviderChartPoint[] = [];
+  for (let i = 0; i < days.length; i++) {
+    points.push({ label: days[i], value: daily.get(days[i]) ?? 0 });
+  }
+  return points;
 }
 
 // ---------------------------------------------------------------------------

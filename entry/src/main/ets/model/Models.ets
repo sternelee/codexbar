@@ -988,7 +988,7 @@ export function widgetHeroLane(providerId: string, snap: UsageSnapshot | null): 
  * 三家字段的语义与源工程一致：
  * - hidesAllWithoutOptionalUsage：关闭「可选用量明细」时整块隐藏全部明细分组
  * - hiddenTitlesWithoutOptionalUsage：关闭时只隐藏列出的分组
- * - costSummaryTitles：这些分组由费用卡承载（用量项选择器里不单独列出）
+ * - costSummaryTitles：仅用于源工程的「用量项选择器」排除，移动端不参与详情过滤
  */
 export interface OptionalDetailsPolicy {
   hidesAllWithoutOptionalUsage: boolean;
@@ -1134,6 +1134,8 @@ export function needsSecondCredential(providerId: string): boolean {
     providerId === 'sub2api' || providerId === 'devin' || providerId === 'bedrock' ||
     providerId === 'clawrouter' || providerId === 'doubao' ||
     providerId === 'minimax' ||
+    // 可选网页会话：Venice 网页版 Credits / HuggingFace Billing 页预付费余额
+    providerId === 'venice' || providerId === 'huggingface' ||
     // 必填：FLORA Workspace ID / Future AGI Secret Key / Cosmic Project ID / Exa API key ID
     providerId === 'flora' || providerId === 'futureagi' || providerId === 'cosmic' ||
     providerId === 'exa' ||
@@ -1141,6 +1143,18 @@ export function needsSecondCredential(providerId: string): boolean {
     providerId === 'aixy' ||
     // 可选：站点（qoder.com / qoder.com.cn；空 = 按粘贴内容自动路由）
     providerId === 'qoder';
+}
+
+/**
+ * 是否持有可用凭证。
+ * 多数服务商的第二栏只是补充字段（组织 ID / Secret Key），主凭证为空时仍视为未配置；
+ * Venice / MiniMax 例外：网页会话 Cookie 本身就能独立查询（网页版 Credits / 配额）。
+ */
+export function providerHasCredential(providerId: string, setting: ProviderSetting): boolean {
+  if (setting.credential.trim().length > 0) {
+    return true;
+  }
+  return (providerId === 'venice' || providerId === 'minimax') && setting.credential2.trim().length > 0;
 }
 
 /** 第二凭证输入框提示文案 */
@@ -1155,7 +1169,13 @@ export function secondCredentialHint(providerId: string): string {
     return LT('可选：自托管 Base URL（默认 https://clawrouter.openclaw.ai）');
   }
   if (providerId === 'minimax') {
-    return LT('可选：platform.minimaxi.com 的会话 Cookie（用于 Billing history 明细）');
+    return LT('可选：platform.minimaxi.com 的会话 Cookie（网页版配额 + Billing history；也可只填这一栏）');
+  }
+  if (providerId === 'venice') {
+    return LT('可选：venice.ai 会话 Cookie（用于网页版 Credits 明细；也支持只填这一栏）');
+  }
+  if (providerId === 'huggingface') {
+    return LT('可选：huggingface.co 会话 Cookie（用于 Billing 页预付费余额）');
   }
   if (providerId === 'qoder') {
     return LT('可选：站点（qoder.com 或 qoder.com.cn，默认自动识别）');

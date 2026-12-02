@@ -19,6 +19,7 @@
  */
 
 import { Http, HttpResult } from '../net/Http';
+import { decodeJwtPayload } from '../common/OAuth';
 import { asArray, asObj, bool, Json, num, optNum, optStr, str } from '../net/Json';
 import {
   AuthKind,
@@ -453,6 +454,108 @@ class NeuralWattProvider implements UsageProvider {
 // IBM Bob
 // ---------------------------------------------------------------------------
 
+const IBM_BOB_BASE = 'https://api.us-east.bob.ibm.com';
+
+/** Bobcoin 数字：整数不带小数，否则两位（对照 Swift bobcoins） */
+export function ibmBobBobcoins(value: number): string {
+  const rounded = Math.round(value);
+  if (Math.abs(value - rounded) < 1e-9) {
+    return `${rounded}`;
+  }
+  return value.toFixed(2);
+}
+
+/** profile.refresh_at：Unix 秒或 ISO 字符串 → 毫秒；无法解析返回 0 */
+export function ibmBobRefreshMs(value: Json): number {
+  if (typeof value === 'number') {
+    const seconds = value as number;
+    if (!isFinite(seconds) || seconds <= 0) {
+      return 0;
+    }
+    return seconds * 1000;
+  }
+  if (typeof value === 'string') {
+    const text = (value as string).trim();
+    if (text.length === 0) {
+      return 0;
+    }
+    const parsed = Date.parse(text);
+    return isNaN(parsed) ? 0 : parsed;
+  }
+  return 0;
+}
+
+/**
+ * 区域域名 → 可信的 https base URL（对照 IBMBobUsageFetcher.regionalBaseURL）：
+ * - 空值回落 us-east
+ * - 自动补 api. 前缀
+ * - 只允许 bob.ibm.com 及其子域，拒绝 userinfo / 端口 / 路径 / 查询 / 片段
+ * 非法时返回空串（调用方按 untrustedRegion 处理）。
+ */
+export function ibmBobRegionalBase(regionDomain: string | null): string {
+  if (regionDomain == null) {
+    return IBM_BOB_BASE;
+  }
+  let raw = regionDomain.trim();
+  if (raw.length === 0) {
+    return IBM_BOB_BASE;
+  }
+  const lower = raw.toLowerCase();
+  if (lower.startsWith('https://')) {
+    raw = raw.substring('https://'.length);
+  } else if (lower.startsWith('http://') || lower.indexOf('://') >= 0) {
+    return '';
+  }
+  if (raw.length === 0 || !/^[a-z0-9.-]+$/.test(raw.toLowerCase())) {
+    return '';
+  }
+  const host = raw.toLowerCase().startsWith('api.') ? raw.toLowerCase() : `api.${raw.toLowerCase()}`;
+  if (host !== 'bob.ibm.com' && !host.endsWith('.bob.ibm.com')) {
+    return '';
+  }
+  return `https://${host}`;
+}
+
+/** 单个团队的逐人预算结果（对照 IBMBobUsageSnapshot.TeamUsage） */
+export class IBMBobTeamUsage {
+  instanceName: string = '';
+  teamName: string = '';
+  planName: string = '';
+  used: number = 0;
+  limit: number | null = null;
+  resetsAt: number = 0;
+}
+
+/** Bobcoin usage 行（label = Team / "Instance · Team"，value = used / limit） */
+export function ibmBobTeamRow(team: IBMBobTeamUsage): ProviderDetailRow {
+  const label = team.teamName === team.instanceName
+    ? team.teamName
+    : `${team.instanceName} · ${team.teamName}`;
+  return {
+    label: label,
+    value: team.limit != null
+      ? `${ibmBobBobcoins(team.used)} / ${ibmBobBobcoins(team.limit)} Bobcoins`
+      : `${ibmBobBobcoins(team.used)} Bobcoins used`,
+    secondary: team.planName.length > 0 ? team.planName : undefined,
+  };
+}
+
+/** 团队预算合计：只有每个团队都有上限时才求和（对照 limitBobcoins） */
+export function ibmBobLimitTotal(teams: IBMBobTeamUsage[]): number | null {
+  if (teams.length === 0) {
+    return null;
+  }
+  let total = 0;
+  for (let i = 0; i < teams.length; i++) {
+    const limit = teams[i].limit;
+    if (limit == null) {
+      return null;
+    }
+    total += limit;
+  }
+  return total;
+}
+
 class IBMBobProvider implements UsageProvider {
   descriptor: ProviderDescriptor = {
     id: 'ibmbob',
@@ -468,12 +571,14 @@ class IBMBobProvider implements UsageProvider {
     if (key.length === 0) {
       return UsageSnapshot.failure(LT('未配置 API Key'));
     }
-    const isJwt = key.split('.').length === 3;
+    const isJwt = key.split('.').length === 3 && decodeJwtPayload(key) != null;
+    const auth = isJwt ? `Bearer ${key}` : `Apikey ${key}`;
     const headers: Record<string, string> = {
-      'authorization': isJwt ? `Bearer ${key}` : `Apikey ${key}`,
+      'authorization': auth,
       'accept': 'application/json',
+      'user-agent': 'CodexBar',
     };
-    const profileResp = await Http.get('https://api.us-east.bob.ibm.com/admin/v1/profile', headers);
+    const profileResp = await Http.get(`${IBM_BOB_BASE}/admin/v1/profile`, headers);
     if (!profileResp.ok) {
       return UsageSnapshot.failure(profileResp.errorText());
     }
@@ -482,73 +587,116 @@ class IBMBobProvider implements UsageProvider {
     if (instances == null || instances.length === 0) {
       return UsageSnapshot.failure(LT('未返回订阅实例'));
     }
-    const inst = asObj(instances[0]);
-    if (inst == null) {
-      return UsageSnapshot.failure(LT('响应解析失败'));
-    }
-    const regionDomain = str(inst, 'region_domain', 'https://api.us-east.bob.ibm.com');
-    const instanceId = str(inst, 'instance_id');
-    const planName = optStr(inst, 'plan_name');
 
-    const teamsHeaders: Record<string, string> = {
-      'authorization': isJwt ? `Bearer ${key}` : `Apikey ${key}`,
-      'accept': 'application/json',
-      'x-instance-id': instanceId,
-    };
-    const teamsResp = await Http.get(`${regionDomain}/admin/v1/teams`, teamsHeaders);
-    if (!teamsResp.ok) {
-      return UsageSnapshot.failure(teamsResp.errorText());
-    }
-    const teamsRoot = asObj(teamsResp.json());
-    const teams = teamsRoot != null ? asArray(teamsRoot['teams']) : null;
-
-    let used = 0;
-    let limit = 0;
-    let resets = 0;
-    const rows: ProviderDetailRow[] = [];
-    if (teams != null) {
-      for (let i = 0; i < teams.length; i++) {
-        const t = asObj(teams[i]);
-        if (t == null) {
+    const teams: IBMBobTeamUsage[] = [];
+    const plans: Set<string> = new Set<string>();
+    for (let i = 0; i < instances.length; i++) {
+      const inst = asObj(instances[i]);
+      if (inst == null) {
+        continue;
+      }
+      const userID = (optStr(inst, 'user_id') ?? '').trim();
+      if (userID.length === 0) {
+        continue;
+      }
+      const instanceId = str(inst, 'instance_id');
+      const instanceNameRaw = optStr(inst, 'instance_name') ?? optStr(inst, 'name');
+      const instanceName = instanceNameRaw != null && instanceNameRaw.trim().length > 0
+        ? instanceNameRaw.trim()
+        : instanceId;
+      const planName = (optStr(inst, 'plan_name') ?? '').trim();
+      if (planName.length > 0) {
+        plans.add(planName);
+      }
+      const resetsAt = ibmBobRefreshMs(inst['refresh_at'] ?? null);
+      const regional = ibmBobRegionalBase(optStr(inst, 'region_domain'));
+      if (regional.length === 0) {
+        return UsageSnapshot.failure(LT('IBM Bob 返回了不可信的区域地址'));
+      }
+      const instTeams = asArray(inst['teams']);
+      if (instTeams == null) {
+        continue;
+      }
+      for (let j = 0; j < instTeams.length; j++) {
+        const team = asObj(instTeams[j]);
+        if (team == null) {
           continue;
         }
-        const tUsed = getNum3(t, ['used_bobcoins', 'usage', 'used']) ?? 0;
-        const tLimit = getNum3(t, ['budget_limit']) ?? 0;
-        used += tUsed;
-        if (tLimit > 0) {
-          limit = tLimit;
+        const teamID = (optStr(team, 'id') ?? '').trim();
+        if (teamID.length === 0) {
+          continue;
         }
-        // 标签/取值对照 Swift Bobcoin usage 分组：
-        // label = teamName（与 instanceName 不同时用 "instanceName · teamName"），
-        // value = "used / limit Bobcoins"（无上限时 "used Bobcoins used"），副文本为套餐名。
-        const instanceName = optStr(inst, 'instance_name') ?? optStr(inst, 'name') ?? instanceId;
-        const tName = str(t, 'team_name', str(t, 'name', `${LT('团队 ')}${i + 1}`));
-        const label = tName === instanceName ? tName : `${instanceName} · ${tName}`;
-        rows.push({
-          label: label,
-          value: tLimit > 0
-            ? `${Math.round(tUsed)} / ${Math.round(tLimit)} Bobcoins`
-            : `${Math.round(tUsed)} Bobcoins used`,
-          secondary: planName ?? undefined,
-        });
-        const refresh = optStr(t, 'refresh_at');
-        if (refresh != null && resets === 0) {
-          resets = isoMs3(refresh);
+        const teamHeaders: Record<string, string> = {
+          'authorization': auth,
+          'accept': 'application/json',
+          'user-agent': 'CodexBar',
+          'x-team-id': teamID,
+        };
+        if (instanceId.length > 0) {
+          teamHeaders['x-instance-id'] = instanceId;
         }
+        const url = `${regional}/admin/v1/teams/${encodeURIComponent(teamID)}/users/${encodeURIComponent(userID)}`;
+        const budgetResp = await Http.get(url, teamHeaders);
+        if (!budgetResp.ok) {
+          return UsageSnapshot.failure(budgetResp.errorText());
+        }
+        const budget = asObj(budgetResp.json());
+        const used = budget != null ? optNum(budget, 'usage') : null;
+        if (used == null || !isFinite(used)) {
+          return UsageSnapshot.failure(LT('响应解析失败'));
+        }
+        const bodyLimit = budget != null ? optNum(budget, 'budget_limit') : null;
+        const teamLimit = optNum(team, 'budget_limit');
+        // 对照上游：响应里的 budget_limit 存在时优先；只有缺失才回退团队预算，
+        // 负数响应值视为无上限（不会反过来采用团队值）。
+        let limit: number | null = null;
+        if (bodyLimit != null) {
+          limit = bodyLimit >= 0 ? bodyLimit : null;
+        } else if (teamLimit != null && teamLimit >= 0) {
+          limit = teamLimit;
+        }
+        const teamNameRaw = optStr(team, 'name');
+        const teamName = teamNameRaw != null && teamNameRaw.trim().length > 0 ? teamNameRaw.trim() : teamID;
+        const usage = new IBMBobTeamUsage();
+        usage.instanceName = instanceName;
+        usage.teamName = teamName;
+        usage.planName = planName;
+        usage.used = Math.max(0, used);
+        usage.limit = limit;
+        usage.resetsAt = resetsAt;
+        teams.push(usage);
       }
     }
-    let primary: RateWindow | null = null;
-    if (limit > 0) {
-      primary = makeWindow(Math.min(100, (used / limit) * 100), resets, true);
+    if (teams.length === 0) {
+      return UsageSnapshot.failure(LT('未返回订阅实例或团队'));
     }
-    const snap = UsageSnapshot.success(primary, null, null);
-    if (planName != null) {
-      snap.identity = { accountEmail: '', accountOrganization: planName, loginMethod: isJwt ? 'JWT' : 'Apikey' };
+
+    let used = 0;
+    let resets = 0;
+    const rows: ProviderDetailRow[] = [];
+    for (let i = 0; i < teams.length; i++) {
+      used += teams[i].used;
+      if (teams[i].resetsAt > 0 && (resets === 0 || teams[i].resetsAt < resets)) {
+        resets = teams[i].resetsAt;
+      }
+      rows.push(ibmBobTeamRow(teams[i]));
     }
-    if (rows.length > 0) {
-      const section: ProviderDetailSection = { title: 'Bobcoin usage', rows: rows };
-      snap.details = [section];
-    }
+    const limit = ibmBobLimitTotal(teams);
+    const usedPercent = limit != null && limit > 0
+      ? Math.min(100, Math.max(0, (used / limit) * 100))
+      : 0;
+    const snap = UsageSnapshot.success(makeWindow(usedPercent, resets, true), null, null);
+    const planNames: string[] = [];
+    plans.forEach((value: string) => {
+      planNames.push(value);
+    });
+    planNames.sort();
+    snap.identity = {
+      accountEmail: '',
+      accountOrganization: planNames.join(', '),
+      loginMethod: 'API key',
+    };
+    snap.details = [{ title: 'Bobcoin usage', rows: rows }];
     return snap;
   }
 }
